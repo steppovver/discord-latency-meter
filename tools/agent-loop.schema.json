@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "findings"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "file", "location", "counterexample", "expected", "actual", "invariant", "regression_test"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "type": "string", "enum": ["P0", "P1"] },
+          "file": { "type": "string" },
+          "location": { "type": "string" },
+          "counterexample": { "type": "string" },
+          "expected": { "type": "string" },
+          "actual": { "type": "string" },
+          "invariant": { "type": "string" },
+          "regression_test": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,19 @@
 # Состояние проекта
 
+## 2026-12-10 — локальный оркестратор ревью принят в DryRun
+
+Добавлены оркестратор Astra/Sol, JSON Schema результатов ревью, сценарии DryRun и инструкция запуска. Оркестратор проверяет кандидата в отдельном Git worktree и продвигает исходную ветку только после PASS, Release-сборки, полного прогона Microsoft.Testing.Platform и проверки Git status. Два раунда ревью по умолчанию допускают одну попытку исправления. Три раунда допускают две.
+
+В `SyncEstimatorInvariantTests` три фиксированных seed задают синтетические истории с разным порядком Add, истёкшими опорами, разворотом T3/T2, повторным прогревом, сменой эпох и переполнением истории. Перекрывающиеся обмены генерируются отдельно с обгоном более раннего запроса на сервере. Рабочий код оценки и пороги сохранены.
+
+- `codex exec --help` подтвердил `--output-schema`, `--json`, `--ephemeral` и `--sandbox` в Codex CLI 0.175.0. `codex login status` подтвердил вход через ChatGPT, `codex debug models` подтвердил оба идентификатора GPT-6.2 и Medium.
+- `./tools/agent-loop.ps1 -DryRun` прошёл 23 сценария с реальными операциями Git во временных репозиториях и подменёнными ответами моделей и проверок .NET. Подтверждены первый PASS, FAIL с исправлением и повторным PASS, повтор дефекта, предел раундов, ошибки CLI и JSON, провалы сборки и тестов, а также сохранение посторонних правок.
+- `dotnet build DelayMeasure.slnx -c Release -p:RestoreLockedMode=true` — четыре проекта, 0 ошибок и предупреждений.
+- `dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 186 --no-ansi --no-progress` — 186 из 186, в том числе 18 новых сценариев, без пропусков.
+- Запуск скрипта из `tools` завершился `BLOCKED/InvalidWorkingDirectory` с кодом 2 до проверки Codex. Вызов уведомления прошёл без предупреждения PowerShell. Появление всплывающего окна визуально не проверялось.
+
+Реальных вызовов моделей, запуска Windows Audio и звонка Discord не было. Следующая проверка обычного режима возможна при отдельном запуске пользователем. DSP отложен.
+
 ## 2026-12-10 — P1 в приоритете проверок SyncEstimator.Add исправлена
 
 На `829f8d2` новый класс `InExchangeRegressionTests` дал 5 падений из 11 при запуске `dotnet test --solution DelayMeasure.slnx -c Release --filter-class '*InExchangeRegressionTests' --minimum-expected-tests 11 --no-ansi --no-progress`. В контрпримере Astra поздний обмен №0 получил `DuplicateOrReordered`, карта сохранила `Ready`.
