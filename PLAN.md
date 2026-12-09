@@ -26,6 +26,8 @@ dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expecte
 
 ## 2. Вертикальный эксперимент WASAPI
 
+**Статус — приёмка открыта.** На Windows 11 подтверждены capture и loopback с пакетными метками. USB-микрофон прошёл физическое отключение и повторное подключение. Для закрытия этапа нужен такой же прогон выбранного выхода в режиме loopback. Результаты записаны в [PROGRESS.md](PROGRESS.md).
+
 **Цель и зависимости.** После этапа 1 подтвердить на Windows самую рискованную границу — метку конкретного кадра для capture и loopback.
 
 **Создать.** `src/WindowsAudio/`, `tools/AudioProbe/`, `src/Core/AudioTimeline.cs`, тесты AudioTimeline в Core.Tests. Добавить проекты в solution, закрепить NAudio.Wasapi 3.3.0 и lock-файл. CLI умеет перечислить endpoint и запросить выбор интерактивно при отсутствии ID. Вывод — только метаданные.
