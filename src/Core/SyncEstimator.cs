@@ -26,9 +26,12 @@ public sealed class SyncEstimator
     private readonly Func<LocalTimestamp> readClock;
     private readonly ClockSyncAssumptions assumptions;
     private readonly List<SyncSample> history = [];
+    private readonly Queue<(long ClientReceipt, long ServerSend)> pendingOrderChecks = new();
     private ClientClockEpoch clientEpoch;
     private ServerClockEpoch serverEpoch;
-    private SyncSample? lastSample;
+    private SyncSample? lastObserved;
+    private SyncSample? lastAnchor;
+    private long? latestCompletedServerSend;
     private LocalTimestamp? lastClockRead;
     private bool clientRegressed;
     private bool serverRegressed;
@@ -55,15 +58,17 @@ public sealed class SyncEstimator
             throw new ArgumentException("A regressed clock requires a new epoch.");
         clientEpoch = client;
         serverEpoch = server;
-        lastSample = null;
+        lastObserved = lastAnchor = null;
+        latestCompletedServerSend = null;
+        pendingOrderChecks.Clear();
         lastClockRead = null;
         clientRegressed = serverRegressed = clockEpochMismatch = false;
         ClearHistory();
     }
 
     /// <summary>
-    /// Accepts transport-validated, matched exchanges with stamps in sequence order on each of
-    /// the four event streams. Capture T4 at receipt, before any processing queue.
+    /// Accepts transport-validated, matched exchanges. Sequence numbers follow client sends.
+    /// Capture T4 at receipt, before any processing queue.
     /// </summary>
     public SyncSampleStatus Add(SyncSample sample)
     {
@@ -76,35 +81,47 @@ public sealed class SyncEstimator
         if (sample.T1.Epoch != clientEpoch || sample.T4.Epoch != clientEpoch ||
             sample.T2.Epoch != serverEpoch || sample.T3.Epoch != serverEpoch)
             return SyncSampleStatus.EpochMismatch;
-        if (lastSample is SyncSample previous && sample.Sequence <= previous.Sequence)
+        if (lastObserved is SyncSample previous && sample.Sequence <= previous.Sequence)
             return SyncSampleStatus.DuplicateOrReordered;
         bool localRegression = sample.T4.Nanoseconds < sample.T1.Nanoseconds ||
             sample.T4.Nanoseconds > now.Nanoseconds;
         bool remoteRegression = sample.T3.Nanoseconds < sample.T2.Nanoseconds;
-        if (lastSample is SyncSample last)
-        {
-            localRegression |= sample.T1.Nanoseconds < last.T1.Nanoseconds ||
-                sample.T4.Nanoseconds < last.T4.Nanoseconds;
-            remoteRegression |= sample.T2.Nanoseconds < last.T2.Nanoseconds ||
-                sample.T3.Nanoseconds < last.T3.Nanoseconds;
-        }
+        localRegression |= lastObserved is SyncSample lastSend && sample.T1.Nanoseconds < lastSend.T1.Nanoseconds;
         if (localRegression || remoteRegression)
         {
             InvalidateRegressedClocks(localRegression, remoteRegression);
             return SyncSampleStatus.ClockRegression;
         }
+        if (lastObserved is SyncSample lastReceipt && sample.T4.Nanoseconds < lastReceipt.T4.Nanoseconds)
+            return SyncSampleStatus.DuplicateOrReordered;
         if (!ClockRegion.IsExchangeFeasible(sample, assumptions))
         {
             ClearHistory();
             return SyncSampleStatus.InvalidTimestamps;
         }
+
+        // A server send is known to precede this server receive once its reply was
+        // received by the client before this request was sent. Overlaps can reorder.
+        while (pendingOrderChecks.TryPeek(out var prior) && prior.ClientReceipt < sample.T1.Nanoseconds)
+        {
+            pendingOrderChecks.Dequeue();
+            latestCompletedServerSend = Math.Max(latestCompletedServerSend ?? long.MinValue, prior.ServerSend);
+        }
+        if (latestCompletedServerSend is long serverSend && sample.T2.Nanoseconds < serverSend)
+        {
+            InvalidateRegressedClocks(local: false, remote: true);
+            return SyncSampleStatus.ClockRegression;
+        }
+        lastObserved = sample;
+        pendingOrderChecks.Enqueue((sample.T4.Nanoseconds, sample.T3.Nanoseconds));
+
         if ((decimal)now.Nanoseconds - sample.T1.Nanoseconds > WindowNanoseconds)
             return SyncSampleStatus.OutsideWindow;
 
-        if (lastSample is SyncSample anchor &&
+        if (lastAnchor is SyncSample anchor &&
             (decimal)sample.T4.Nanoseconds - anchor.T4.Nanoseconds > ClockMap.MaximumAnchorAgeNanoseconds)
             ClearHistory();
-        lastSample = sample;
+        lastAnchor = sample;
         RemoveExpired(now);
         history.Add(sample);
         map = null;
@@ -128,7 +145,7 @@ public sealed class SyncEstimator
         if (status != ClockSyncStatus.Ready)
             return status;
         // Keep captured history during a queue drain. Add resets it on an actual receipt gap.
-        if (lastSample is SyncSample last &&
+        if (lastAnchor is SyncSample last &&
             (decimal)now.Nanoseconds - last.T4.Nanoseconds > ClockMap.MaximumAnchorAgeNanoseconds)
             return ClockSyncStatus.Stale;
         RemoveExpired(now);
