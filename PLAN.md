@@ -53,6 +53,8 @@ dotnet run -c Release --no-build --project tools/AudioProbe -- loopback --second
 
 ## 3. Синхронизация и интервалы
 
+**Статус — завершён 2026-12-09.** Core проверен на независимых синтетических часах двух клиентов и VPS. Реальный обмен и калибровка профиля остаются задачами интеграции. Результаты записаны в [PROGRESS.md](PROGRESS.md).
+
 **Цель и зависимости.** После этапов 1–2 реализовать математическую модель без сети и без системных часов UTC.
 
 **Создать.** `src/Core/ClockMap.cs`, `src/Core/SyncEstimator.cs`, сценарии ClockSync и ErrorBudget в Core.Tests. FakeClock и модель очередей должны знать истинную общую шкалу отдельно от вычислителя.
@@ -60,9 +62,10 @@ dotnet run -c Release --no-build --project tools/AudioProbe -- loopback --second
 **Проверки.**
 
 ```powershell
-dotnet build DelayMeasure.slnx -c Release
-dotnet test tests/Core.Tests -c Release --no-build --filter FullyQualifiedName~ClockSync
-dotnet test tests/Core.Tests -c Release --no-build --filter FullyQualifiedName~ErrorBudget
+dotnet restore DelayMeasure.slnx --locked-mode --force-evaluate
+dotnet build DelayMeasure.slnx -c Release --no-restore
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 61
+dotnet run -c Release --no-build --project tools/AudioProbe -- list
 ```
 
 **Приёмка.** В фиксированных сценариях offset ±2 с, два независимых drift до ±150 ppm, направления 5/35 и 35/5 мс, симметричный маршрут, переменная обработка VPS, очереди, пропуски и перестановка seq. Проверить знак theta, исключение времени обработки, смещение midpoint на 15 мс при 5/35, вхождение истины в интервал для каждого принятого события в пределах гипотез модели. Проверить накопление расхождения на 10 мин синтетического времени, смену наклона, сон, прыжок UTC, рестарт VPS и утрату lock. Диагностировать неразличимую асимметрию, обе сетевые погрешности входят в D.
