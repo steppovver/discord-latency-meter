@@ -1,7 +1,12 @@
-﻿*.bundle
+*.bundle
 bin/
 obj/
 .vs/
 TestResults/
 
 .codex/config.toml
+artifacts/
+*.wav
+*.wav.json
+.env
+.env.*

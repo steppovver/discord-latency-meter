@@ -1,0 +1,24 @@
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      DLM_TOKEN: ${DLM_TOKEN:?Set DLM_TOKEN}
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
+    restart: unless-stopped
+  tls:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      DLM_DOMAIN: ${DLM_DOMAIN:?Set DLM_DOMAIN}
+    ports:
+      - "80:80"
+      - "${DLM_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+volumes:
+  caddy-data:
+  caddy-config:

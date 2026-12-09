@@ -2,6 +2,17 @@
 
 Каждый этап — отдельное проверяемое изменение. Пути ниже проектные. Команды приведены для корня репозитория в PowerShell; Linux-команды Compose выполняются в окружении с Docker. По окончании этапа записать результаты в PROGRESS.md и создать коммит. При любом стоп-условии завершать этап статусом «заблокирован» до получения фактических подтверждений.
 
+## Экспериментальная ветка приёмки консольного MVP
+
+Пользовательская проба запускается через [QUICKSTART.md](QUICKSTART.md). Реализация объединяет захват, DSP и транспорт первой фразы. `src/Client` содержит CLI, команды `record` и `match` работают автономно. `src/Protocol` и `src/Server` ведут одну пробу на пару сокетов, тест Kestrel входит в Microsoft.Testing.Platform. Изначальные критерии полевого допуска остаются в этапах 4–7. Текущие P1 в Core, независимый корпус речи, полный бюджет ошибок, реальный Broadcast и двухмашинная приёмка остаются открытыми задачами.
+
+```powershell
+dotnet restore DelayMeasure.slnx --locked-mode
+dotnet build DelayMeasure.slnx -c Release --no-restore
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 195 --no-ansi --no-progress
+dotnet publish src/Client/Client.csproj -c Release -r win-x64 --self-contained true -p:NuGetLockFilePath=packages.win-x64.lock.json -p:RestoreLockedMode=true -o artifacts/client-win-x64
+```
+
 ## 1. Каркас и единицы времени
 
 **Статус — завершён 2026-12-09.** Release-сборка и 31 тест xUnit через `dotnet test` подтверждены на Windows. Результаты записаны в [PROGRESS.md](PROGRESS.md).

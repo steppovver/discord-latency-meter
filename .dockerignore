@@ -1,0 +1,7 @@
+.git
+**/bin
+**/obj
+artifacts
+**/*.wav
+**/*.wav.json
+**/.env*

@@ -48,8 +48,19 @@ public static class WasapiProbe
         }
     }
 
+    public static AudioRecording Record(ProbeMode mode, string endpointId, TimeSpan duration,
+        ClientClockEpoch clockEpoch, TextWriter output, CancellationToken cancellation, Action? started = null)
+    {
+        var collector = new RecordingCollector(clockEpoch);
+        int status = Capture(mode, endpointId, duration, false, output, cancellation, collector, started);
+        cancellation.ThrowIfCancellationRequested();
+        if (status != 0)
+            throw new InvalidOperationException("No usable WASAPI packets. Check the endpoint, microphone permissions and active playback.");
+        return collector.Build();
+    }
+
     private static int Capture(ProbeMode mode, string endpointId, TimeSpan duration, bool delayCheck,
-        TextWriter output, CancellationToken cancellation)
+        TextWriter output, CancellationToken cancellation, RecordingCollector? collector = null, Action? started = null)
     {
         using var enumerator = new MMDeviceEnumerator();
         using MMDevice device = enumerator.GetDevice(endpointId);
@@ -73,8 +84,9 @@ public static class WasapiProbe
         client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
         AudioCaptureClient capture = client.AudioCaptureClient;
         var streamEpoch = new AudioStreamEpoch(Guid.NewGuid());
-        var clockEpoch = new ClientClockEpoch(Guid.NewGuid());
+        var clockEpoch = collector?.ClockEpoch ?? new ClientClockEpoch(Guid.NewGuid());
         var diagnostics = new ProbeDiagnostics(streamEpoch, clockEpoch, format.SampleRate);
+        collector?.Initialize(mode, device.FriendlyName, endpointId, streamEpoch, format, encoding, duration);
         WaitHandle[] handles = [ready, cancellation.WaitHandle];
 
         output.WriteLine($"{mode} shared | endpoint={device.FriendlyName} | streamEpoch={streamEpoch.Id} | qpcEpoch={clockEpoch.Id}");
@@ -88,7 +100,8 @@ public static class WasapiProbe
         client.Start();
         try
         {
-            Drain(capture, device, diagnostics, format, encoding, handles, duration, delayCheck, cancellation);
+            started?.Invoke();
+            Drain(capture, device, diagnostics, format, encoding, handles, duration, delayCheck, cancellation, collector);
             client.Stop();
         }
         catch
@@ -108,7 +121,7 @@ public static class WasapiProbe
 
     private static void Drain(AudioCaptureClient capture, MMDevice device, ProbeDiagnostics diagnostics,
         WaveFormat format, WaveFormatEncoding encoding, WaitHandle[] handles, TimeSpan duration,
-        bool delayCheck, CancellationToken cancellation)
+        bool delayCheck, CancellationToken cancellation, RecordingCollector? collector)
     {
         long start = Stopwatch.GetTimestamp();
         while (!cancellation.IsCancellationRequested)
@@ -139,6 +152,7 @@ public static class WasapiProbe
                 catch (COMException error) when (error.HResult == BufferError)
                 {
                     diagnostics.BufferError();
+                    collector?.BreakContinuity();
                     break;
                 }
                 if (frames == 0)
@@ -149,6 +163,8 @@ public static class WasapiProbe
                 try
                 {
                     readQpc = Stopwatch.GetTimestamp();
+                    collector?.Append(pointer, frames, unchecked((ulong)position), unchecked((ulong)q100),
+                        (AudioPacketFlags)flags);
                     peak = flags.HasFlag(AudioClientBufferFlags.Silent)
                         ? 0
                         : ReadPeak(pointer, checked(frames * format.BlockAlign), encoding, format.BitsPerSample);
@@ -171,28 +187,32 @@ public static class WasapiProbe
     {
         if (pointer == IntPtr.Zero)
             throw new InvalidOperationException("WASAPI returned a null pointer for a non-silent packet.");
-        if ((encoding, bits) is not ((WaveFormatEncoding.IeeeFloat, 32) or
-            (WaveFormatEncoding.Pcm, 8 or 16 or 24 or 32)))
+        if (!SupportsPcm(encoding, bits))
             return null;
 
         var data = new ReadOnlySpan<byte>((void*)pointer, length);
         double peak = 0;
         for (int offset = 0; offset < data.Length; offset += bits / 8)
         {
-            var sample = data[offset..];
-            double value = (encoding, bits) switch
-            {
-                (WaveFormatEncoding.IeeeFloat, 32) => BinaryPrimitives.ReadSingleLittleEndian(sample),
-                (_, 8) => (sample[0] - 128) / 128d,
-                (_, 16) => BinaryPrimitives.ReadInt16LittleEndian(sample) / 32768d,
-                (_, 24) => ((sample[0] << 8) | (sample[1] << 16) | (sample[2] << 24)) / 2147483648d,
-                _ => BinaryPrimitives.ReadInt32LittleEndian(sample) / 2147483648d,
-            };
+            double value = ReadSample(data[offset..], encoding, bits);
             if (double.IsFinite(value))
                 peak = Math.Max(peak, Math.Abs(value));
         }
         return peak;
     }
+
+    internal static bool SupportsPcm(WaveFormatEncoding encoding, int bits) =>
+        (encoding, bits) is (WaveFormatEncoding.IeeeFloat, 32) or (WaveFormatEncoding.Pcm, 8 or 16 or 24 or 32);
+
+    internal static float ReadSample(ReadOnlySpan<byte> sample, WaveFormatEncoding encoding, int bits) =>
+        (encoding, bits) switch
+        {
+            (WaveFormatEncoding.IeeeFloat, 32) => BinaryPrimitives.ReadSingleLittleEndian(sample),
+            (_, 8) => (sample[0] - 128) / 128f,
+            (_, 16) => BinaryPrimitives.ReadInt16LittleEndian(sample) / 32768f,
+            (_, 24) => ((sample[0] << 8) | (sample[1] << 16) | (sample[2] << 24)) / 2147483648f,
+            _ => BinaryPrimitives.ReadInt32LittleEndian(sample) / 2147483648f,
+        };
 
     private static bool IsInvalidation(COMException error) =>
         error.HResult is DeviceInvalidated or ResourcesInvalidated;

@@ -30,12 +30,26 @@ public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 Lowe
         var receiverStatus = receiverMap.TryProject(receiver, out var b);
         if (receiverStatus != ClockProjectionStatus.Success)
             return receiverStatus;
+        return TryMeasure(a, b, out delay);
+    }
 
-        Int128 lower = (Int128)b.Lower.Nanoseconds - a.Upper.Nanoseconds;
-        Int128 upper = (Int128)b.Upper.Nanoseconds - a.Lower.Nanoseconds;
+    /// <summary>Combines independent, already-bracketed projections of the same marker.</summary>
+    public static ClockProjectionStatus TryMeasure(ServerTimeProjection sender, ServerTimeProjection receiver,
+        out ClockDelay delay)
+    {
+        delay = default;
+        var epoch = sender.Estimate.Epoch;
+        if (epoch.Id == Guid.Empty || sender.Lower.Epoch != epoch || sender.Upper.Epoch != epoch ||
+            receiver.Estimate.Epoch != epoch || receiver.Lower.Epoch != epoch || receiver.Upper.Epoch != epoch)
+            return ClockProjectionStatus.EpochMismatch;
+        if (sender.Lower.Nanoseconds > sender.Estimate.Nanoseconds || sender.Estimate.Nanoseconds > sender.Upper.Nanoseconds ||
+            receiver.Lower.Nanoseconds > receiver.Estimate.Nanoseconds || receiver.Estimate.Nanoseconds > receiver.Upper.Nanoseconds)
+            return ClockProjectionStatus.ClockUncertain;
+        Int128 lower = (Int128)receiver.Lower.Nanoseconds - sender.Upper.Nanoseconds;
+        Int128 upper = (Int128)receiver.Upper.Nanoseconds - sender.Lower.Nanoseconds;
         if (upper - lower > 100_000_000)
             return ClockProjectionStatus.ClockUncertain;
-        delay = new((Int128)b.Estimate.Nanoseconds - a.Estimate.Nanoseconds, lower, upper);
+        delay = new((Int128)receiver.Estimate.Nanoseconds - sender.Estimate.Nanoseconds, lower, upper);
         return ClockProjectionStatus.Success;
     }
 }

@@ -15,5 +15,7 @@
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
     <ProjectReference Include="../../src/Core/Core.csproj" />
+    <ProjectReference Include="../../src/Protocol/Protocol.csproj" />
+    <ProjectReference Include="../../src/Server/Server.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>
