@@ -12,9 +12,13 @@ public enum SyncSampleStatus
     ClockRegression,
     Inconsistent,
     CausalHistoryFull,
+    CausalOrderUnknown,
 }
 
-public enum ClockSyncStatus { Ready, WarmingUp, Stale, EpochMismatch, ClockRegression, CausalHistoryFull }
+public enum ClockSyncStatus
+{
+    Ready, WarmingUp, Stale, EpochMismatch, ClockRegression, CausalHistoryFull, CausalOrderUnknown,
+}
 
 /// <summary>Maintains a 60-second fit window and bounded causal history. Call serially.</summary>
 public sealed class SyncEstimator
@@ -29,6 +33,8 @@ public sealed class SyncEstimator
     private readonly ClockSyncAssumptions assumptions;
     private readonly List<SyncSample> history = [];
     private readonly Dictionary<ulong, (long T1, long T2, long T3, long T4)> confirmedExchanges = [];
+    private readonly HashSet<ClientClockEpoch> retiredClientEpochs = [];
+    private readonly HashSet<ServerClockEpoch> retiredServerEpochs = [];
     private ClientClockEpoch clientEpoch;
     private ServerClockEpoch serverEpoch;
     private SyncSample? lastObserved;
@@ -38,6 +44,9 @@ public sealed class SyncEstimator
     private bool serverRegressed;
     private bool clockEpochMismatch;
     private bool causalHistoryFull;
+    private bool causalOrderUnknown;
+    private long? priorClientMaxServerSend;
+    private long clientResetBoundary;
     private ClockRegion? region;
     private ClockMap? map;
     private long version;
@@ -48,25 +57,66 @@ public sealed class SyncEstimator
         this.readClock = readClock ?? throw new ArgumentNullException(nameof(readClock));
         this.assumptions = assumptions ?? throw new ArgumentNullException(nameof(assumptions));
         this.assumptions.Validate();
-        Reset(clientEpoch, serverEpoch);
+        ValidateEpochs(clientEpoch, serverEpoch);
+        this.clientEpoch = clientEpoch;
+        this.serverEpoch = serverEpoch;
     }
 
-    /// <summary>Authoritative epoch binding, also used after a known sleep, reconnect or frequency change.</summary>
+    /// <summary>Rebinds after an authoritative change of at least one monotonic clock epoch.</summary>
+    /// <remarks>
+    /// Before changing the client epoch, stop the old request stream and submit its captured replies.
+    /// The clock reader must already supply the new client epoch. Send new requests strictly after
+    /// the timestamp read at Reset. The caller must validate epoch provenance and discard retired replies.
+    /// </remarks>
     public void Reset(ClientClockEpoch client, ServerClockEpoch server)
     {
-        if (client.Id == Guid.Empty || server.Id == Guid.Empty)
-            throw new ArgumentException("Both clock epochs must be non-empty.");
-        if ((clientRegressed && client == clientEpoch) || (serverRegressed && server == serverEpoch))
+        ValidateEpochs(client, server);
+        bool newClient = client != clientEpoch;
+        bool newServer = server != serverEpoch;
+        if (!newClient && !newServer)
+            throw new ArgumentException("Reset requires a change of clock epoch.");
+        if (retiredClientEpochs.Contains(client) || retiredServerEpochs.Contains(server))
+            throw new ArgumentException("A retired clock epoch cannot be rebound.");
+        if ((clientRegressed && !newClient) || (serverRegressed && !newServer))
             throw new ArgumentException("A regressed clock requires a new epoch.");
-        if (causalHistoryFull && client == clientEpoch && server == serverEpoch)
-            throw new ArgumentException("A full causal history requires a new clock binding.");
+        if ((causalHistoryFull || causalOrderUnknown) && !newServer)
+            throw new ArgumentException("Incomplete server causal history requires a new server epoch.");
+
+        if (newClient)
+        {
+            var boundary = readClock();
+            if (boundary.Epoch != client)
+                throw new ArgumentException("The clock reader must supply the new client epoch.", nameof(client));
+            retiredClientEpochs.Add(clientEpoch);
+            clientResetBoundary = boundary.Nanoseconds;
+            lastClockRead = boundary;
+            clientRegressed = clockEpochMismatch = false;
+        }
+        if (newServer)
+        {
+            retiredServerEpochs.Add(serverEpoch);
+            priorClientMaxServerSend = null;
+            serverRegressed = causalHistoryFull = causalOrderUnknown = false;
+        }
+        else
+        {
+            // All retained replies were captured before Reset. Only new sends after
+            // the boundary can be ordered against them across client clock epochs.
+            foreach (var exchange in confirmedExchanges.Values)
+                if (priorClientMaxServerSend is not long max || exchange.T3 > max)
+                    priorClientMaxServerSend = exchange.T3;
+        }
         clientEpoch = client;
         serverEpoch = server;
         lastObserved = lastAnchor = null;
         confirmedExchanges.Clear();
-        lastClockRead = null;
-        clientRegressed = serverRegressed = clockEpochMismatch = causalHistoryFull = false;
         ClearHistory();
+    }
+
+    private static void ValidateEpochs(ClientClockEpoch client, ServerClockEpoch server)
+    {
+        if (client.Id == Guid.Empty || server.Id == Guid.Empty)
+            throw new ArgumentException("Both clock epochs must be non-empty.");
     }
 
     /// <summary>
@@ -86,6 +136,8 @@ public sealed class SyncEstimator
             return SyncSampleStatus.EpochMismatch;
         if (status == ClockSyncStatus.CausalHistoryFull)
             return SyncSampleStatus.CausalHistoryFull;
+        if (status == ClockSyncStatus.CausalOrderUnknown)
+            return SyncSampleStatus.CausalOrderUnknown;
         if (confirmedExchanges.ContainsKey(sample.Sequence))
             return SyncSampleStatus.DuplicateOrReordered;
         long t1 = sample.T1.Nanoseconds;
@@ -111,6 +163,21 @@ public sealed class SyncEstimator
                 return SyncSampleStatus.DuplicateOrReordered;
             ClearHistory();
             return SyncSampleStatus.InvalidTimestamps;
+        }
+
+        if (priorClientMaxServerSend is long priorServerSend)
+        {
+            if (t1 <= clientResetBoundary)
+            {
+                causalOrderUnknown = true;
+                ClearHistory();
+                return SyncSampleStatus.CausalOrderUnknown;
+            }
+            if (t2 < priorServerSend)
+            {
+                InvalidateRegressedClocks(local: false, remote: true);
+                return SyncSampleStatus.ClockRegression;
+            }
         }
 
         // Client receipt before client send orders the corresponding server events.
@@ -229,6 +296,8 @@ public sealed class SyncEstimator
         lastClockRead = now;
         if (clientRegressed || serverRegressed)
             return ClockSyncStatus.ClockRegression;
+        if (causalOrderUnknown)
+            return ClockSyncStatus.CausalOrderUnknown;
         return causalHistoryFull ? ClockSyncStatus.CausalHistoryFull : ClockSyncStatus.Ready;
     }
 

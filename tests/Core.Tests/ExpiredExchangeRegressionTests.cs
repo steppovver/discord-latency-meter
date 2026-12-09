@@ -146,6 +146,10 @@ public sealed class ExpiredExchangeRegressionTests
         Assert.Equal(ClockSyncStatus.CausalHistoryFull, history.Estimator.GetMap(out var map));
         Assert.Null(map);
         Assert.Throws<ArgumentException>(() => history.Estimator.Reset(history.Client, history.Server));
+        var newClient = new ClientClockEpoch(Guid.NewGuid());
+        history.Now = new(newClient, 0);
+        Assert.Throws<ArgumentException>(() => history.Estimator.Reset(newClient, history.Server));
+        history.Now = next.T4;
         history.Estimator.Reset(history.Client, new(Guid.NewGuid()));
         Assert.Equal(ClockSyncStatus.WarmingUp, history.Estimator.GetMap(out _));
     }
