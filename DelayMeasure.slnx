@@ -1,4 +1,6 @@
 <Solution>
   <Project Path="src/Core/Core.csproj" />
+  <Project Path="src/WindowsAudio/WindowsAudio.csproj" />
   <Project Path="tests/Core.Tests/Core.Tests.csproj" />
+  <Project Path="tools/AudioProbe/AudioProbe.csproj" />
 </Solution>

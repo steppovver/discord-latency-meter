@@ -33,12 +33,17 @@ dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expecte
 **Проверки.**
 
 ```powershell
-dotnet build DelayMeasure.slnx -c Release
-dotnet test tests/Core.Tests -c Release --no-build --filter FullyQualifiedName~AudioTimeline
-dotnet run -c Release --project tools/AudioProbe -- list
-dotnet run -c Release --project tools/AudioProbe -- capture --seconds 60
-dotnet run -c Release --project tools/AudioProbe -- loopback --seconds 60
+dotnet restore DelayMeasure.slnx --locked-mode --force-evaluate
+dotnet build DelayMeasure.slnx -c Release --no-restore
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 1
+dotnet run -c Release --no-build --project tools/AudioProbe -- list
+dotnet run -c Release --no-build --project tools/AudioProbe -- capture --seconds 60 --delay-check
+dotnet run -c Release --no-build --project tools/AudioProbe -- loopback --seconds 60 --delay-check
 ```
+
+В интерактивной консоли выбрать номер endpoint нужного направления. Для запуска по ID указать `--endpoint '<полный ID из list>'`. В capture произнести короткую тестовую фразу с паузой. В loopback сделать паузу, воспроизвести на выбранном выходе локальный WAV, остановить воспроизведение и повторить его. Для каждого режима повторить с отключением выбранного endpoint во время пробы и открыть его заново после подключения. Для встроенного устройства можно использовать сменное устройство того же направления, если его физическое отключение недоступно.
+
+Ожидаемый вывод — ненулевой `timestampValid` и пиковый уровень при сигнале, координаты первого кадра и QPC в единицах по 100 нс. `--delay-check` один раз задерживает поток чтения после освобождения пакета. Для успешного сравнения `mappedBefore` и `mappedAfter` совпадают, а `nextPacket=Continuous` подтверждает непрерывность на ближайшем следующем пакете. При отключении ожидается завершение с причиной и кодом 3. После повторного открытия должна появиться новая `streamEpoch`. Вывод при простое loopback может содержать пустые чтения без аудиокадров.
 
 **Приёмка.** На Win11 с доступом к устройствам произнести фразу в микрофон, воспроизвести на выбранный вывод обычный WAV, повторить с интервалом тишины и переподключением. По каждому режиму приложить к PROGRESS агрегаты: формат, число валидных пакетов и флагов, шаг позиции, диапазон оценок частоты, residual p50/p95/max, возраст пакета, размер буфера и reported latency. В тесте отложить обработчик на 20 мс без потери пакета: координата того же кадра совпадает до округления. Отдельно проверить потерю пакета и восстановление с новой эпохой, SILENT/EMPTY, 44,1/48 кГц, stereo и дробную позицию на синтетике.
 
