@@ -1,5 +1,17 @@
 # Состояние проекта
 
+## 2026-12-10 — P1 в приоритете проверок SyncEstimator.Add исправлена
+
+На `829f8d2` новый класс `InExchangeRegressionTests` дал 5 падений из 11 при запуске `dotnet test --solution DelayMeasure.slnx -c Release --filter-class '*InExchangeRegressionTests' --minimum-expected-tests 11 --no-ansi --no-progress`. В контрпримере Astra поздний обмен №0 получил `DuplicateOrReordered`, карта сохранила `Ready`.
+
+`SyncEstimator.Add` проверяет эпохи, повторы и локальные метки, фиксирует доказанную регрессию внутри обмена и между подтверждёнными обменами, затем применяет фильтры модели. Номер запроса задаёт причинный порядок отправок независимо от порядка обработки. Лимит причинной истории и условия `Reset` сохранены. Сценарии описаны в [повторном ревью](REVIEW_SYNC_2.md).
+
+- `dotnet build DelayMeasure.slnx -c Release -t:Rebuild` — четыре проекта, 0 ошибок и предупреждений.
+- `dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 168 --no-ansi --no-progress` — Microsoft.Testing.Platform выполнила 168 из 168 тестов, пропусков нет.
+- `dotnet run -c Release --no-build --project tools/AudioProbe -- list` — три входа и три выхода Windows Audio. Синхронизация проверена на синтетических обменах. Захват WASAPI, реальный VPS и звонок Discord не запускались.
+
+Следующая проверка при интеграции транспорта — подтверждение обменов, происхождение эпох и сохранение причинных сведений при переподключении. Этап DSP не начат.
+
 ## 2026-12-10 — P1 при Reset исправлена
 
 На `8d042c4` запуск `dotnet test --solution DelayMeasure.slnx -c Release --filter-class '*SyncResetTests' --minimum-expected-tests 5 --no-ansi --no-progress` дал 4 падения из 5. В контрпримере Astra прежняя пара эпох прошла Reset, обмен B получил Accepted, карта после прогрева получила Ready. Смена только клиентской эпохи также скрыла прежнее свидетельство.

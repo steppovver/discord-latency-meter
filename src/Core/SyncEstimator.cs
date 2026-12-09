@@ -138,58 +138,54 @@ public sealed class SyncEstimator
             return SyncSampleStatus.CausalHistoryFull;
         if (status == ClockSyncStatus.CausalOrderUnknown)
             return SyncSampleStatus.CausalOrderUnknown;
+        // A matched sequence identifies one exchange. A repeated reply is not new evidence.
         if (confirmedExchanges.ContainsKey(sample.Sequence))
             return SyncSampleStatus.DuplicateOrReordered;
         long t1 = sample.T1.Nanoseconds;
         long t2 = sample.T2.Nanoseconds;
         long t3 = sample.T3.Nanoseconds;
         long t4 = sample.T4.Nanoseconds;
-        bool reorderedSequence = lastObserved is SyncSample previous && sample.Sequence <= previous.Sequence;
-        bool reordered = reorderedSequence ||
-            (lastObserved is SyncSample lastReceipt && t4 < lastReceipt.T4.Nanoseconds);
-        bool localRegression = t4 < t1 || t4 > now.Nanoseconds ||
-            (!reorderedSequence && lastObserved is SyncSample lastSend && t1 < lastSend.T1.Nanoseconds);
-        bool remoteRegression = t3 < t2;
-        if (localRegression || remoteRegression)
+        if (t4 > now.Nanoseconds)
+            return SyncSampleStatus.InvalidTimestamps;
+
+        // Within a confirmed exchange, the protocol orders the stamps independently of Add.
+        if (t4 < t1 || t3 < t2)
         {
-            if (reorderedSequence)
-                return SyncSampleStatus.DuplicateOrReordered;
-            InvalidateRegressedClocks(localRegression, remoteRegression);
+            InvalidateRegressedClocks(local: t4 < t1, remote: t3 < t2);
             return SyncSampleStatus.ClockRegression;
         }
         if (!ClockRegion.IsExchangeFeasible(sample, assumptions))
         {
-            if (reordered)
+            if (IsReordered(sample))
                 return SyncSampleStatus.DuplicateOrReordered;
             ClearHistory();
             return SyncSampleStatus.InvalidTimestamps;
         }
 
-        if (priorClientMaxServerSend is long priorServerSend)
+        if (priorClientMaxServerSend.HasValue && t1 <= clientResetBoundary)
         {
-            if (t1 <= clientResetBoundary)
-            {
-                causalOrderUnknown = true;
-                ClearHistory();
-                return SyncSampleStatus.CausalOrderUnknown;
-            }
-            if (t2 < priorServerSend)
-            {
-                InvalidateRegressedClocks(local: false, remote: true);
-                return SyncSampleStatus.ClockRegression;
-            }
+            causalOrderUnknown = true;
+            ClearHistory();
+            return SyncSampleStatus.CausalOrderUnknown;
         }
 
+        bool localRegression = false;
+        bool remoteRegression = priorClientMaxServerSend is long priorServerSend && t2 < priorServerSend;
+        // Sequence orders client sends. Compare both directions regardless of processing order.
         // Client receipt before client send orders the corresponding server events.
-        // Either exchange can reach Add first. Overlapping exchanges impose no order.
-        foreach (var prior in confirmedExchanges.Values)
+        foreach (var (sequence, prior) in confirmedExchanges)
         {
-            if ((prior.T4 < t1 && prior.T3 > t2) || (t4 < prior.T1 && t3 > prior.T2))
-            {
-                InvalidateRegressedClocks(local: false, remote: true);
-                return SyncSampleStatus.ClockRegression;
-            }
+            localRegression |= sequence < sample.Sequence ? prior.T1 > t1 : t1 > prior.T1;
+            remoteRegression |= (prior.T4 < t1 && prior.T3 > t2) || (t4 < prior.T1 && t3 > prior.T2);
+            if (localRegression && remoteRegression)
+                break;
         }
+        if (localRegression || remoteRegression)
+        {
+            InvalidateRegressedClocks(localRegression, remoteRegression);
+            return SyncSampleStatus.ClockRegression;
+        }
+
         // Arbitrarily late delivery makes eviction unsafe within this binding.
         if (confirmedExchanges.Count == MaximumConfirmedExchanges)
         {
@@ -198,7 +194,16 @@ public sealed class SyncEstimator
             return SyncSampleStatus.CausalHistoryFull;
         }
         confirmedExchanges.Add(sample.Sequence, (t1, t2, t3, t4));
-        if (reordered)
+        return UpdateModel(sample, now);
+    }
+
+    private bool IsReordered(SyncSample sample) =>
+        lastObserved is SyncSample previous &&
+        (sample.Sequence <= previous.Sequence || sample.T4.Nanoseconds < previous.T4.Nanoseconds);
+
+    private SyncSampleStatus UpdateModel(SyncSample sample, LocalTimestamp now)
+    {
+        if (IsReordered(sample))
             return SyncSampleStatus.DuplicateOrReordered;
         lastObserved = sample;
 
