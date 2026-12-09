@@ -43,15 +43,16 @@ public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 Lowe
 /// <summary>Descriptive diagnostics. The midpoint MAD is neither a confidence interval nor a bias bound.</summary>
 public readonly record struct ClockSyncStatistics(int SampleCount, int FitSampleCount,
     decimal MinimumRttNanoseconds, decimal MedianRttNanoseconds, decimal P95RttNanoseconds,
-    decimal MidpointResidualMadNanoseconds);
+    decimal? MidpointResidualMadNanoseconds, int FitPairCount, decimal FitSpanNanoseconds)
+{
+    public bool UsesFallbackRate => FitPairCount == 0;
+}
 
 /// <summary>Immutable model for a single client and server epoch, with bracketing support.</summary>
 public sealed class ClockMap
 {
-    internal const decimal PpmScale = 1_000_000;
+    internal const long PpmScale = 1_000_000;
     internal const long MaximumAnchorAgeNanoseconds = 3_000_000_000;
-    // Outward padding for finite decimal arithmetic in the centred model.
-    private const decimal NumericPaddingNanoseconds = 1;
 
     private readonly ClockRegion region;
     private readonly ClockVertex point;
@@ -78,23 +79,25 @@ public sealed class ClockMap
     public LocalTimestamp LastReceivedAt { get; }
     public ClockSyncStatistics Statistics { get; }
     public ClockSyncAssumptions Assumptions { get; }
-    public decimal DriftPpm => point.DriftPpm;
-    public decimal MinimumDriftPpm => region.Vertices.Min(v => v.DriftPpm);
-    public decimal MaximumDriftPpm => region.Vertices.Max(v => v.DriftPpm);
+    public decimal DriftPpm => point.DriftPpm.ToDecimal();
+    /// <summary>Lower feasible drift in ppm, rounded down to decimal precision.</summary>
+    public decimal MinimumDriftPpm => region.Vertices.Min(v => v.DriftPpm).ToDecimal(direction: -1);
+    /// <summary>Upper feasible drift in ppm, rounded up to decimal precision.</summary>
+    public decimal MaximumDriftPpm => region.Vertices.Max(v => v.DriftPpm).ToDecimal(direction: 1);
 
     public ClockProjectionStatus TryProject(LocalTimestamp timestamp, out ServerTimeProjection projection)
     {
         projection = default;
         if (timestamp.Epoch != ClientEpoch)
             return ClockProjectionStatus.EpochMismatch;
-        decimal c = timestamp.Nanoseconds;
+        long c = timestamp.Nanoseconds;
         var support = CheckSupport(c, c);
         if (support != ClockProjectionStatus.Success)
             return support;
 
-        decimal pad = Assumptions.NonAffineNanoseconds + NumericPaddingNanoseconds;
-        decimal lo = region.Vertices.Min(v => region.Project(v, c)) - pad;
-        decimal hi = region.Vertices.Max(v => region.Project(v, c)) + pad;
+        long pad = Assumptions.NonAffineNanoseconds;
+        var lo = region.Vertices.Min(v => region.Project(v, c)) - pad;
+        var hi = region.Vertices.Max(v => region.Project(v, c)) + pad;
         if (!TryRoundBounds(region.Project(point, c), lo, hi, out var rounded))
             return ClockProjectionStatus.Overflow;
         projection = new(new(ServerEpoch, rounded.Estimate), new(ServerEpoch, rounded.Lower),
@@ -116,25 +119,20 @@ public sealed class ClockMap
             timestamp.Estimate.Nanoseconds > timestamp.Upper.Nanoseconds)
             throw new ArgumentException("Expected a server interval containing its estimate.", nameof(timestamp));
 
-        decimal pad = Assumptions.NonAffineNanoseconds + NumericPaddingNanoseconds;
-        try
-        {
-            decimal lo = region.Vertices.Min(v => region.Unproject(v, timestamp.Lower.Nanoseconds - pad));
-            decimal hi = region.Vertices.Max(v => region.Unproject(v, timestamp.Upper.Nanoseconds + pad));
-            decimal estimate = region.Unproject(point, timestamp.Estimate.Nanoseconds);
-            if (!TryRoundBounds(estimate, lo, hi, out var rounded))
-                return ClockProjectionStatus.Overflow;
-            var support = CheckSupport(rounded.Lower, rounded.Upper);
-            if (support != ClockProjectionStatus.Success)
-                return support;
-            projection = new(new(ClientEpoch, rounded.Estimate), new(ClientEpoch, rounded.Lower),
-                new(ClientEpoch, rounded.Upper));
-            return ClockProjectionStatus.Success;
-        }
-        catch (OverflowException)
-        {
+        long pad = Assumptions.NonAffineNanoseconds;
+        ClockFraction serverLower = (ClockFraction)timestamp.Lower.Nanoseconds - pad;
+        ClockFraction serverUpper = (ClockFraction)timestamp.Upper.Nanoseconds + pad;
+        var lo = region.Vertices.Min(v => region.Unproject(v, serverLower));
+        var hi = region.Vertices.Max(v => region.Unproject(v, serverUpper));
+        var estimate = region.Unproject(point, timestamp.Estimate.Nanoseconds);
+        if (!TryRoundBounds(estimate, lo, hi, out var rounded))
             return ClockProjectionStatus.Overflow;
-        }
+        var support = CheckSupport(rounded.Lower, rounded.Upper);
+        if (support != ClockProjectionStatus.Success)
+            return support;
+        projection = new(new(ClientEpoch, rounded.Estimate), new(ClientEpoch, rounded.Lower),
+            new(ClientEpoch, rounded.Upper));
+        return ClockProjectionStatus.Success;
     }
 
     private ClockProjectionStatus CheckSupport(decimal lower, decimal upper)
@@ -154,16 +152,15 @@ public sealed class ClockMap
 
     private decimal Distance(decimal c) => anchors.Min(anchor => Math.Abs(c - anchor));
 
-    private static bool TryRoundBounds(decimal estimate, decimal lo, decimal hi,
+    private static bool TryRoundBounds(ClockFraction estimate, ClockFraction lo, ClockFraction hi,
         out (long Estimate, long Lower, long Upper) result)
     {
         result = default;
-        decimal lower = Math.Floor(lo);
-        decimal upper = Math.Ceiling(hi);
+        var lower = lo.Round(direction: -1);
+        var upper = hi.Round(direction: 1);
         if (lower < long.MinValue || upper > long.MaxValue)
             return false;
-        result = ((long)Math.Clamp(Math.Round(estimate, MidpointRounding.AwayFromZero), lower, upper),
-            (long)lower, (long)upper);
+        result = ((long)estimate.Round(direction: 0), (long)lower, (long)upper);
         return true;
     }
 }

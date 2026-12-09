@@ -30,6 +30,9 @@ public sealed class SyncEstimator
     private ServerClockEpoch serverEpoch;
     private SyncSample? lastSample;
     private LocalTimestamp? lastClockRead;
+    private bool clientRegressed;
+    private bool serverRegressed;
+    private bool clockEpochMismatch;
     private ClockRegion? region;
     private ClockMap? map;
     private long version;
@@ -48,13 +51,20 @@ public sealed class SyncEstimator
     {
         if (client.Id == Guid.Empty || server.Id == Guid.Empty)
             throw new ArgumentException("Both clock epochs must be non-empty.");
+        if ((clientRegressed && client == clientEpoch) || (serverRegressed && server == serverEpoch))
+            throw new ArgumentException("A regressed clock requires a new epoch.");
         clientEpoch = client;
         serverEpoch = server;
         lastSample = null;
         lastClockRead = null;
+        clientRegressed = serverRegressed = clockEpochMismatch = false;
         ClearHistory();
     }
 
+    /// <summary>
+    /// Accepts transport-validated, matched exchanges with stamps in sequence order on each of
+    /// the four event streams. Capture T4 at receipt, before any processing queue.
+    /// </summary>
     public SyncSampleStatus Add(SyncSample sample)
     {
         var now = readClock();
@@ -68,23 +78,32 @@ public sealed class SyncEstimator
             return SyncSampleStatus.EpochMismatch;
         if (lastSample is SyncSample previous && sample.Sequence <= previous.Sequence)
             return SyncSampleStatus.DuplicateOrReordered;
-        if (sample.T1.Nanoseconds > sample.T4.Nanoseconds || sample.T2.Nanoseconds > sample.T3.Nanoseconds ||
-            sample.T4.Nanoseconds > now.Nanoseconds ||
-            sample.RoundTripAtRate(ClockRegion.Rate(assumptions.MaximumDriftPpm)) < -2 * assumptions.ConstraintSlack)
+        bool localRegression = sample.T4.Nanoseconds < sample.T1.Nanoseconds ||
+            sample.T4.Nanoseconds > now.Nanoseconds;
+        bool remoteRegression = sample.T3.Nanoseconds < sample.T2.Nanoseconds;
+        if (lastSample is SyncSample last)
+        {
+            localRegression |= sample.T1.Nanoseconds < last.T1.Nanoseconds ||
+                sample.T4.Nanoseconds < last.T4.Nanoseconds;
+            remoteRegression |= sample.T2.Nanoseconds < last.T2.Nanoseconds ||
+                sample.T3.Nanoseconds < last.T3.Nanoseconds;
+        }
+        if (localRegression || remoteRegression)
+        {
+            InvalidateRegressedClocks(localRegression, remoteRegression);
+            return SyncSampleStatus.ClockRegression;
+        }
+        if (!ClockRegion.IsExchangeFeasible(sample, assumptions))
+        {
+            ClearHistory();
             return SyncSampleStatus.InvalidTimestamps;
+        }
         if ((decimal)now.Nanoseconds - sample.T1.Nanoseconds > WindowNanoseconds)
             return SyncSampleStatus.OutsideWindow;
 
-        if (lastSample is SyncSample last)
-        {
-            if (sample.T1.Nanoseconds < last.T4.Nanoseconds || sample.T2.Nanoseconds < last.T3.Nanoseconds)
-            {
-                ClearHistory();
-                return SyncSampleStatus.ClockRegression;
-            }
-            if ((decimal)now.Nanoseconds - last.T4.Nanoseconds > ClockMap.MaximumAnchorAgeNanoseconds)
-                ClearHistory();
-        }
+        if (lastSample is SyncSample anchor &&
+            (decimal)sample.T4.Nanoseconds - anchor.T4.Nanoseconds > ClockMap.MaximumAnchorAgeNanoseconds)
+            ClearHistory();
         lastSample = sample;
         RemoveExpired(now);
         history.Add(sample);
@@ -108,12 +127,10 @@ public sealed class SyncEstimator
         var status = CheckClock(now);
         if (status != ClockSyncStatus.Ready)
             return status;
+        // Keep captured history during a queue drain. Add resets it on an actual receipt gap.
         if (lastSample is SyncSample last &&
             (decimal)now.Nanoseconds - last.T4.Nanoseconds > ClockMap.MaximumAnchorAgeNanoseconds)
-        {
-            ClearHistory();
             return ClockSyncStatus.Stale;
-        }
         RemoveExpired(now);
         if (region is null || history.Count < MinimumSamples ||
             history[^1].ClientMidpoint - history[0].ClientMidpoint < MinimumSpanNanoseconds)
@@ -141,17 +158,23 @@ public sealed class SyncEstimator
                         ClockMap.PpmScale / span);
             }
         }
-        var fit = feasible.SelectPoint(selected, drifts.Count == 0 ? 0 : Median(drifts));
-        var residuals = selected.Select(s => s.ServerMidpoint - feasible.Project(fit, s.ClientMidpoint)).ToArray();
-        decimal residualMedian = Median(residuals);
+        var fit = feasible.SelectPoint(history, selected, drifts.Count == 0 ? 0 : Median(drifts), assumptions);
+        decimal? mad = null;
+        if (drifts.Count > 0)
+        {
+            var residuals = selected.Select(s => (ClockFraction.FromDecimal(s.ServerMidpoint) -
+                feasible.Project(fit, ClockFraction.FromDecimal(s.ClientMidpoint))).ToDecimal()).ToArray();
+            decimal residualMedian = Median(residuals);
+            mad = Median(residuals.Select(r => Math.Abs(r - residualMedian)));
+        }
         var stats = new ClockSyncStatistics(history.Count, selected.Length, rtts[0], medianRtt,
-            rtts[(int)Math.Ceiling(rtts.Length * 0.95m) - 1],
-            Median(residuals.Select(r => Math.Abs(r - residualMedian))));
+            rtts[(int)Math.Ceiling(rtts.Length * 0.95m) - 1], mad, drifts.Count,
+            selected[^1].ClientMidpoint - selected[0].ClientMidpoint);
         return new(clientEpoch, serverEpoch, ++version, history[^1].T4, feasible, fit,
             history.Select(s => s.ClientMidpoint).ToArray(), stats, assumptions);
     }
 
-    internal static decimal Median(IEnumerable<decimal> values) => MedianSorted(values.Order().ToArray());
+    private static decimal Median(IEnumerable<decimal> values) => MedianSorted(values.Order().ToArray());
 
     private static decimal MedianSorted(decimal[] ordered) =>
         (ordered[(ordered.Length - 1) / 2] + ordered[ordered.Length / 2]) / 2;
@@ -160,16 +183,25 @@ public sealed class SyncEstimator
     {
         if (now.Epoch != clientEpoch)
         {
+            clockEpochMismatch = true;
             ClearHistory();
-            return ClockSyncStatus.EpochMismatch;
         }
+        if (clockEpochMismatch)
+            return ClockSyncStatus.EpochMismatch;
         if (lastClockRead is LocalTimestamp last && now.Nanoseconds < last.Nanoseconds)
         {
-            ClearHistory();
+            InvalidateRegressedClocks(local: true, remote: false);
             return ClockSyncStatus.ClockRegression;
         }
         lastClockRead = now;
-        return ClockSyncStatus.Ready;
+        return clientRegressed || serverRegressed ? ClockSyncStatus.ClockRegression : ClockSyncStatus.Ready;
+    }
+
+    private void InvalidateRegressedClocks(bool local, bool remote)
+    {
+        clientRegressed |= local;
+        serverRegressed |= remote;
+        ClearHistory();
     }
 
     private void RemoveExpired(LocalTimestamp now)
