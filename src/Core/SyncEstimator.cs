@@ -11,31 +11,33 @@ public enum SyncSampleStatus
     OutsideWindow,
     ClockRegression,
     Inconsistent,
+    CausalHistoryFull,
 }
 
-public enum ClockSyncStatus { Ready, WarmingUp, Stale, EpochMismatch, ClockRegression }
+public enum ClockSyncStatus { Ready, WarmingUp, Stale, EpochMismatch, ClockRegression, CausalHistoryFull }
 
-/// <summary>Maintains a 60-second history for one client to one VPS. Call serially.</summary>
+/// <summary>Maintains a 60-second fit window and bounded causal history. Call serially.</summary>
 public sealed class SyncEstimator
 {
     private const long WindowNanoseconds = 60_000_000_000;
     private const long MinimumSpanNanoseconds = 10_000_000_000;
     private const long BucketNanoseconds = 5_000_000_000;
     private const int MinimumSamples = 12;
+    private const int MaximumConfirmedExchanges = 4096;
 
     private readonly Func<LocalTimestamp> readClock;
     private readonly ClockSyncAssumptions assumptions;
     private readonly List<SyncSample> history = [];
-    private readonly Queue<(long ClientReceipt, long ServerSend)> pendingOrderChecks = new();
+    private readonly Dictionary<ulong, (long T1, long T2, long T3, long T4)> confirmedExchanges = [];
     private ClientClockEpoch clientEpoch;
     private ServerClockEpoch serverEpoch;
     private SyncSample? lastObserved;
     private SyncSample? lastAnchor;
-    private long? latestCompletedServerSend;
     private LocalTimestamp? lastClockRead;
     private bool clientRegressed;
     private bool serverRegressed;
     private bool clockEpochMismatch;
+    private bool causalHistoryFull;
     private ClockRegion? region;
     private ClockMap? map;
     private long version;
@@ -56,13 +58,14 @@ public sealed class SyncEstimator
             throw new ArgumentException("Both clock epochs must be non-empty.");
         if ((clientRegressed && client == clientEpoch) || (serverRegressed && server == serverEpoch))
             throw new ArgumentException("A regressed clock requires a new epoch.");
+        if (causalHistoryFull && client == clientEpoch && server == serverEpoch)
+            throw new ArgumentException("A full causal history requires a new clock binding.");
         clientEpoch = client;
         serverEpoch = server;
         lastObserved = lastAnchor = null;
-        latestCompletedServerSend = null;
-        pendingOrderChecks.Clear();
+        confirmedExchanges.Clear();
         lastClockRead = null;
-        clientRegressed = serverRegressed = clockEpochMismatch = false;
+        clientRegressed = serverRegressed = clockEpochMismatch = causalHistoryFull = false;
         ClearHistory();
     }
 
@@ -81,39 +84,56 @@ public sealed class SyncEstimator
         if (sample.T1.Epoch != clientEpoch || sample.T4.Epoch != clientEpoch ||
             sample.T2.Epoch != serverEpoch || sample.T3.Epoch != serverEpoch)
             return SyncSampleStatus.EpochMismatch;
-        if (lastObserved is SyncSample previous && sample.Sequence <= previous.Sequence)
+        if (status == ClockSyncStatus.CausalHistoryFull)
+            return SyncSampleStatus.CausalHistoryFull;
+        if (confirmedExchanges.ContainsKey(sample.Sequence))
             return SyncSampleStatus.DuplicateOrReordered;
-        bool localRegression = sample.T4.Nanoseconds < sample.T1.Nanoseconds ||
-            sample.T4.Nanoseconds > now.Nanoseconds;
-        bool remoteRegression = sample.T3.Nanoseconds < sample.T2.Nanoseconds;
-        localRegression |= lastObserved is SyncSample lastSend && sample.T1.Nanoseconds < lastSend.T1.Nanoseconds;
+        long t1 = sample.T1.Nanoseconds;
+        long t2 = sample.T2.Nanoseconds;
+        long t3 = sample.T3.Nanoseconds;
+        long t4 = sample.T4.Nanoseconds;
+        bool reorderedSequence = lastObserved is SyncSample previous && sample.Sequence <= previous.Sequence;
+        bool reordered = reorderedSequence ||
+            (lastObserved is SyncSample lastReceipt && t4 < lastReceipt.T4.Nanoseconds);
+        bool localRegression = t4 < t1 || t4 > now.Nanoseconds ||
+            (!reorderedSequence && lastObserved is SyncSample lastSend && t1 < lastSend.T1.Nanoseconds);
+        bool remoteRegression = t3 < t2;
         if (localRegression || remoteRegression)
         {
+            if (reorderedSequence)
+                return SyncSampleStatus.DuplicateOrReordered;
             InvalidateRegressedClocks(localRegression, remoteRegression);
             return SyncSampleStatus.ClockRegression;
         }
-        if (lastObserved is SyncSample lastReceipt && sample.T4.Nanoseconds < lastReceipt.T4.Nanoseconds)
-            return SyncSampleStatus.DuplicateOrReordered;
         if (!ClockRegion.IsExchangeFeasible(sample, assumptions))
         {
+            if (reordered)
+                return SyncSampleStatus.DuplicateOrReordered;
             ClearHistory();
             return SyncSampleStatus.InvalidTimestamps;
         }
 
-        // A server send is known to precede this server receive once its reply was
-        // received by the client before this request was sent. Overlaps can reorder.
-        while (pendingOrderChecks.TryPeek(out var prior) && prior.ClientReceipt < sample.T1.Nanoseconds)
+        // Client receipt before client send orders the corresponding server events.
+        // Either exchange can reach Add first. Overlapping exchanges impose no order.
+        foreach (var prior in confirmedExchanges.Values)
         {
-            pendingOrderChecks.Dequeue();
-            latestCompletedServerSend = Math.Max(latestCompletedServerSend ?? long.MinValue, prior.ServerSend);
+            if ((prior.T4 < t1 && prior.T3 > t2) || (t4 < prior.T1 && t3 > prior.T2))
+            {
+                InvalidateRegressedClocks(local: false, remote: true);
+                return SyncSampleStatus.ClockRegression;
+            }
         }
-        if (latestCompletedServerSend is long serverSend && sample.T2.Nanoseconds < serverSend)
+        // Arbitrarily late delivery makes eviction unsafe within this binding.
+        if (confirmedExchanges.Count == MaximumConfirmedExchanges)
         {
-            InvalidateRegressedClocks(local: false, remote: true);
-            return SyncSampleStatus.ClockRegression;
+            causalHistoryFull = true;
+            ClearHistory();
+            return SyncSampleStatus.CausalHistoryFull;
         }
+        confirmedExchanges.Add(sample.Sequence, (t1, t2, t3, t4));
+        if (reordered)
+            return SyncSampleStatus.DuplicateOrReordered;
         lastObserved = sample;
-        pendingOrderChecks.Enqueue((sample.T4.Nanoseconds, sample.T3.Nanoseconds));
 
         if ((decimal)now.Nanoseconds - sample.T1.Nanoseconds > WindowNanoseconds)
             return SyncSampleStatus.OutsideWindow;
@@ -130,10 +150,6 @@ public sealed class SyncEstimator
             return SyncSampleStatus.Accepted;
 
         ClearHistory();
-        // A clock change invalidates the previous lock. A valid new exchange can seed the next one.
-        region = ClockRegion.Fit([sample], assumptions);
-        if (region is not null)
-            history.Add(sample);
         return SyncSampleStatus.Inconsistent;
     }
 
@@ -211,7 +227,9 @@ public sealed class SyncEstimator
             return ClockSyncStatus.ClockRegression;
         }
         lastClockRead = now;
-        return clientRegressed || serverRegressed ? ClockSyncStatus.ClockRegression : ClockSyncStatus.Ready;
+        if (clientRegressed || serverRegressed)
+            return ClockSyncStatus.ClockRegression;
+        return causalHistoryFull ? ClockSyncStatus.CausalHistoryFull : ClockSyncStatus.Ready;
     }
 
     private void InvalidateRegressedClocks(bool local, bool remote)
