@@ -4,19 +4,23 @@
 
 ## 1. Каркас и единицы времени
 
+**Статус — завершён 2026-12-09.** Release-сборка и 31 тест xUnit через `dotnet test` подтверждены на Windows. Результаты записаны в [PROGRESS.md](PROGRESS.md).
+
 **Цель и зависимости.** Начать с текущего дизайн-коммита. Обеспечить воспроизводимую сборку и развести номер кадра, raw counter, q100 и секунды сервера.
 
-**Создать.** `DelayMeasure.slnx`, `global.json`, `.gitignore`, `Directory.Packages.props`, `src/Core/`, `tests/Core.Tests/`. Включить lock-файлы NuGet. Зафиксировать SDK 10.0.405 с разрешённым rollForward latestPatch либо явно обновить baseline по официальному каталогу. Выбрать стабильный xUnit и совместимый runner VSTest для приведённых фильтров, зафиксировать проверенные версии. Создать тесты TimeUnits и минимальные контракты эпох.
+**Создать.** `DelayMeasure.slnx`, `global.json`, `.gitignore`, `Directory.Packages.props`, `src/Core/`, `tests/Core.Tests/`. Включить lock-файлы NuGet. Зафиксировать SDK 10.0.405 с разрешённым rollForward latestPatch либо явно обновить baseline по официальному каталогу. Зафиксировать проверенные версии xUnit и запускать тесты через Microsoft.Testing.Platform. Создать тесты TimeUnits и минимальные контракты эпох.
 
 **Проверки.**
 
 ```powershell
 dotnet --list-sdks
 dotnet restore DelayMeasure.slnx --use-lock-file
-dotnet restore DelayMeasure.slnx --locked-mode
+dotnet restore DelayMeasure.slnx --locked-mode --force-evaluate
 dotnet build DelayMeasure.slnx -c Release --no-restore
-dotnet test tests/Core.Tests -c Release --no-build --filter FullyQualifiedName~TimeUnits
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 1
 ```
+
+`global.json` выбирает Microsoft.Testing.Platform для `dotnet test`. В `Core.Tests` задано `UseMicrosoftTestingPlatformRunner=true`. Для запуска решения платформа использует именованные каналы Windows. Если управляемая среда блокирует их, повторить запуск с разрешением на доступ к каналам.
 
 **Приёмка.** Проверены разные QPF (включая отличный от 10 МГц), большой timestamp без переполнения, округление 100 нс, знаковая разность и запрет смешения эпох. Повторный locked restore сохраняет зависимости. **Стоп:** нет SDK, зелёный запуск с нулём найденных тестов либо одно и то же числовое поле трактуется в разных единицах.
 
