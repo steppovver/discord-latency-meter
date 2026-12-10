@@ -57,6 +57,15 @@ public sealed record AudioRecording(float[] Samples, RecordingTiming Timing)
 {
     public CaptureFormat? Format { get; init; }
     public CaptureCounts? Counts { get; init; }
+    // Opt-in diagnostic copy in native channel order. Samples is still the selected DSP channel.
+    public float[]? InterleavedChannels { get; init; }
+
+    public void ClearAudio()
+    {
+        Array.Clear(Samples);
+        if (InterleavedChannels is { } channels)
+            Array.Clear(channels);
+    }
 }
 
 public sealed record CaptureFormat(int SampleRateHz, int Channels, string Encoding, int ContainerBits, int ValidBits,

@@ -12,6 +12,8 @@ internal sealed record LabOptions(string Mode, int Rounds, string ReportRoot, in
     string? PlaybackDevice, int? VolumePercent)
 {
     public TimeSpan ReadyTimeout { get; init; } = TimeSpan.FromSeconds(25);
+    public bool SaveAudio { get; init; }
+    public string? PlaybackWaveSha256 { get; init; }
 }
 
 internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWriter output,
@@ -37,6 +39,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             {
                 var prepared = await WaitForPeer(connection, "prepared", options.ReadyTimeout, lifetime.Token);
                 report.BBuild = prepared.Build ?? throw new InvalidDataException("Missing receiver build.");
+                if (options.SaveAudio && !prepared.SaveAudio)
+                    throw new LabException("AudioSavingNotConsentedByPeerOrUnsupported");
                 await connection.WarmUp(lifetime.Token);
                 for (int i = 1; i <= options.Rounds; i++)
                 {
@@ -50,8 +54,12 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                     attempt.CancelAfter(TimeSpan.FromSeconds(LabProtocol.TrialSeconds));
                     using var captureWindow = CancellationTokenSource.CreateLinkedTokenSource(attempt.Token);
                     captureWindow.CancelAfter(TimeSpan.FromSeconds(TrialTiming.SourceDeadlineSeconds));
-                    await connection.Send(new("lab-start", TrialId: current.TrialId), captureWindow.Token);
-                    await SendTrial(connection, endpoint, play, current, attempt.Token, captureWindow.Token);
+                    var armed = await connection.Send(new("lab-start", TrialId: current.TrialId, SaveAudio: options.SaveAudio),
+                        captureWindow.Token);
+                    if (options.SaveAudio && (!armed.SaveAudio || armed.TrialId != current.TrialId))
+                        throw new LabException("AudioSavingNotAuthorizedForTrial");
+                    await SendTrial(connection, endpoint, play, current, attempt.Token, captureWindow.Token,
+                        options.SaveAudio ? options : null);
                     await connection.Send(new("lab-finish", TrialId: current.TrialId), attempt.Token);
                     current.EndedUtc = DateTimeOffset.UtcNow;
                     if (current.B?.Fault is { } fault)
@@ -107,7 +115,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         };
     }
 
-    public async Task<int> Receiver(string endpoint, CancellationToken user)
+    public async Task<int> Receiver(string endpoint, CancellationToken user, string? audioRoot = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(user);
         lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.PairingSeconds + LabProtocol.SessionSeconds));
@@ -124,7 +132,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             try
             {
                 await connection.WarmUp(lifetime.Token);
-                await connection.Send(new("lab-prepare", Build: LabReport.Build), lifetime.Token);
+                await connection.Send(new("lab-prepare", Build: LabReport.Build, SaveAudio: audioRoot is not null), lifetime.Token);
                 Guid previous = Guid.Empty;
                 while (true)
                 {
@@ -139,7 +147,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                         previous = state.TrialId;
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                         attempt.CancelAfter(TimeSpan.FromSeconds(LabProtocol.TrialSeconds));
-                        failedTrial = !await ReceiveTrial(connection, endpoint, previous, attempt.Token, lifetime.Token);
+                        failedTrial = !await ReceiveTrial(connection, endpoint, welcome.RunId, previous,
+                            state.SaveAudio ? audioRoot : null, attempt.Token, lifetime.Token);
                     }
                     else
                         await Task.Delay(200, lifetime.Token);
@@ -161,7 +170,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
     }
 
     private async Task SendTrial(TrialConnection connection, string endpoint, Func<CancellationToken, Task>? play,
-        LabTrialReport current, CancellationToken token, CancellationToken captureToken)
+        LabTrialReport current, CancellationToken token, CancellationToken captureToken, LabOptions? retention)
     {
         Guid trialId = current.TrialId;
         var state = await WaitForTrial(connection, trialId, "ready", captureToken);
@@ -177,7 +186,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         byte[]? pcm = null;
         try
         {
-            recording = await CaptureSource(connection.ClientEpoch, endpoint, play, captureToken);
+            recording = await CaptureSource(connection.ClientEpoch, endpoint, play, captureToken, retention is not null);
             var captured = CaptureMetrics(recording);
             current.A = new(captured, null, null, await connection.LabProjection(null, token));
             var closed = await connection.Send(new("closed", TrialId: trialId), token);
@@ -196,6 +205,17 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 selected.ActiveMs, selected.LongestActiveMs, selected.SelectedActiveMs, selected.SelectedLongestActiveMs,
                 selected.SelectedWeakestThirdMs, selected.SelectedMinimumModulatedBands);
             current.A = current.A with { Activity = activity };
+            if (reference is { } clip)
+            {
+                current.A = current.A with
+                {
+                    Reference = new(clip.StartSample, clip.StartSample + clip.Samples.Length, clip.CenterSample)
+                };
+                pcm = Pcm16.Encode(clip.Samples);
+            }
+            if (retention is not null)
+                output.WriteLine($"Saved local capture: {DiagnosticAudio.Save(retention.ReportRoot, current.RunId, trialId, "a",
+                    recording, selected.Status, current.A.Reference, pcm, retention.PlaybackWaveSha256, retention.VolumePercent)}");
             if (captured.ClippedSamples > 0)
                 current.Warnings.Add("A microphone reached full scale. Check microphone gain and speaker volume.");
             AddCaptureWarnings("A", captured, current.Warnings);
@@ -207,10 +227,6 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             }
             else
             {
-                current.A = current.A with
-                {
-                    Reference = new(reference.StartSample, reference.StartSample + reference.Samples.Length, reference.CenterSample)
-                };
                 state = await WaitForTrial(connection, trialId, "closed", token);
                 if (state.Receiver is { } failed)
                 {
@@ -219,9 +235,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 }
                 var clock = await connection.LabProjection(stamp, token);
                 current.A = current.A with { Clock = clock };
-                pcm = Pcm16.Encode(reference.Samples);
                 await connection.Upload(new("offer", Projection: clock.Projection, Center: reference.CenterSample, TrialId: trialId),
-                    pcm, token);
+                    pcm!, token);
             }
             var result = await WaitForTrial(connection, trialId, "result", token);
             current.B = result.Receiver ?? throw new InvalidDataException("Missing receiver diagnostics.");
@@ -247,18 +262,17 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 Array.Clear(reference.Samples);
             if (samples is not null && samples != recording?.Samples)
                 Array.Clear(samples);
-            if (recording is not null)
-                Array.Clear(recording.Samples);
+            recording?.ClearAudio();
         }
     }
 
     private async Task<AudioRecording> CaptureSource(ClientClockEpoch epoch, string endpoint,
-        Func<CancellationToken, Task>? play, CancellationToken token)
+        Func<CancellationToken, Task>? play, CancellationToken token, bool retainChannels)
     {
         using var recording = CancellationTokenSource.CreateLinkedTokenSource(token);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var capture = audio.Capture(ProbeMode.Capture, endpoint, epoch, () => started.TrySetResult(),
-            () => countdown(recording.Token), recording.Token);
+            () => countdown(recording.Token), recording.Token, retainChannels);
         Task? playback = null;
         try
         {
@@ -286,7 +300,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         catch
         {
             await recording.CancelAsync();
-            try { Array.Clear((await capture).Samples); }
+            try { (await capture).ClearAudio(); }
             catch (Exception) { }
             if (playback is not null)
             {
@@ -297,13 +311,13 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         }
     }
 
-    private async Task<bool> ReceiveTrial(TrialConnection connection, string endpoint, Guid trialId,
-        CancellationToken token, CancellationToken session)
+    private async Task<bool> ReceiveTrial(TrialConnection connection, string endpoint, Guid runId, Guid trialId,
+        string? audioRoot, CancellationToken token, CancellationToken session)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var recording = CancellationTokenSource.CreateLinkedTokenSource(token);
         var capture = audio.Capture(ProbeMode.Loopback, endpoint, connection.ClientEpoch, () => started.TrySetResult(),
-            null, recording.Token);
+            null, recording.Token, audioRoot is not null);
         AudioRecording? received = null;
         byte[]? pcm = null;
         float[]? template = null, samples = null;
@@ -320,6 +334,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             await connection.Send(new("ready", TrialId: trialId), token);
             received = await capture;
             metrics = CaptureMetrics(received);
+            if (audioRoot is not null)
+                output.WriteLine($"Saved local capture: {DiagnosticAudio.Save(audioRoot, runId, trialId, "b", received)}");
             await connection.Send(new("closed", TrialId: trialId), token);
             var (metadata, bytes) = await connection.AwaitReference(token, trialId);
             pcm = bytes;
@@ -379,8 +395,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 Array.Clear(template);
             if (samples is not null && samples != received?.Samples)
                 Array.Clear(samples);
-            if (received is not null)
-                Array.Clear(received.Samples);
+            received?.ClearAudio();
         }
     }
 

@@ -6,22 +6,36 @@ namespace DelayMeasure.Client;
 
 internal static class LabCli
 {
-    public static Task<int> Agent(string device, CancellationToken token)
+    public static Task<int> Agent(string device, string[] arguments, CancellationToken token)
     {
+        string? root = arguments switch
+        {
+            ["--consent"] => null,
+            ["--consent", "--save-audio"] => Path.GetFullPath("lab-audio"),
+            ["--consent", "--save-audio", "--reports", var directory] => Path.GetFullPath(directory),
+            _ => throw new ArgumentException("Run DelayMeter lab-agent --help.")
+        };
         Console.WriteLine("Lab consent: record only the private test call on the selected final output, one window per trial.");
-        return Connect().Receiver(Program.Endpoint(ProbeMode.Loopback, device), token);
+        if (root is not null)
+            Console.WriteLine("Audio retention consent: keep the complete local capture for paired, mutually authorized trials.");
+        return Connect().Receiver(Program.Endpoint(ProbeMode.Loopback, device), token, root);
     }
 
     public static async Task<int> Sender(string device, string[] arguments, CancellationToken token)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        bool consent = false;
+        bool consent = false, saveAudio = false;
         for (int i = 0; i < arguments.Length; i++)
         {
             string key = arguments[i];
             if (key == "--consent" && !consent)
             {
                 consent = true;
+                continue;
+            }
+            if (key == "--save-audio" && !saveAudio)
+            {
+                saveAudio = true;
                 continue;
             }
             if (key is not ("--rounds" or "--mode" or "--wav" or "--output" or "--volume" or "--pause-ms" or "--reports") ||
@@ -53,11 +67,14 @@ internal static class LabCli
         if (code?.Length != 64 || !code.All(Uri.IsHexDigit))
             throw new ArgumentException("Set DLM_LAB_CODE to the one-time pairing code from consenting B.");
 
-        Console.WriteLine("Lab consent: record the selected physical microphone for each trial, and relay one 1.5 s reference when selected.");
-        Console.WriteLine("Confirm all participants consent and the physical mic on A and final output on B are selected.");
+        Console.WriteLine("Lab consent: record the selected microphone endpoint for each trial, and relay one 1.5 s reference when selected.");
+        Console.WriteLine("Confirm all participants consent and the intended endpoints on A and B are selected.");
+        if (saveAudio)
+            Console.WriteLine("Audio retention consent: keep the complete local capture for paired, mutually authorized trials.");
         if (playback)
             Console.WriteLine("Discord echo cancellation may suppress acoustic playback. Start with low speaker volume; use Manual if suppression is suspected.");
-        return await run.Sender(code, endpoint, new(mode, rounds, root, pause, renderName, playback ? volume : null),
+        return await run.Sender(code, endpoint, new(mode, rounds, root, pause, renderName, playback ? volume : null)
+            { SaveAudio = saveAudio, PlaybackWaveSha256 = player?.WaveSha256 },
             player is null ? null : cancellation => player.Play(render!, cancellation), token);
 
         int Number(string name, int fallback, int min, int max)

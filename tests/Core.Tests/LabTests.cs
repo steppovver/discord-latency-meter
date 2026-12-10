@@ -71,7 +71,8 @@ public sealed class LabTests
         var a = new SyntheticAudio(SyntheticSpeech.SourceRate, _ => source, TimeSpan.FromSeconds(2.4));
         var b = new SyntheticAudio(SyntheticSpeech.ReceiverRate, i => i == 1 ? [] : receiver, TimeSpan.FromSeconds(3.7));
         var output = new PairingOutput();
-        var agent = test.Run(b, output).Receiver("b-test", test.Token);
+        bool save = mode == "playback";
+        var agent = test.Run(b, output).Receiver("b-test", test.Token, test.Root);
         string code = await output.Code.Task.WaitAsync(test.Token);
         Assert.Equal(0, b.Starts);
         int plays = 0;
@@ -83,7 +84,8 @@ public sealed class LabTests
             return Task.CompletedTask;
         };
         int result = await test.Run(a, controllerLog, _ => Assert.Equal(a.Starts + 1, b.Starts))
-            .Sender(code, "a-test", new(mode, 2, test.Root, 500, mode == "playback" ? "test speakers" : null, null),
+            .Sender(code, "a-test", new LabOptions(mode, 2, test.Root, 500, mode == "playback" ? "test speakers" : null, null)
+                { SaveAudio = save },
                 playback, test.Token);
         Assert.Equal(0, result);
         Assert.Equal(0, await agent);
@@ -97,6 +99,26 @@ public sealed class LabTests
         Assert.NotEqual(trials[0].GetProperty("trialId").GetGuid(), trials[1].GetProperty("trialId").GetGuid());
         Assert.Equal("NoReceiverAudio", trials[0].GetProperty("outcome").GetProperty("dspStatus").GetString());
         Assert.Equal("Matched", trials[1].GetProperty("outcome").GetProperty("dspStatus").GetString());
+        var waves = Directory.GetFiles(test.Root, "*.wav", SearchOption.AllDirectories);
+        Assert.Equal(save ? 4 : 0, waves.Length);
+        if (save)
+        {
+            string directory = Assert.Single(waves.Select(Path.GetDirectoryName).Distinct())!;
+            var completed = trials[1].GetProperty("trialId").GetGuid();
+            var savedA = DiagnosticAudio.Read(Path.Combine(directory, $"{completed:N}-a.wav"));
+            var savedB = DiagnosticAudio.Read(Path.Combine(directory, $"{completed:N}-b.wav"));
+            Assert.Equal(source, savedA.Samples);
+            Assert.Equal(receiver, savedB.Samples);
+            Assert.Equal(completed, savedA.Metadata?.TrialId);
+            Assert.Equal(completed, savedB.Metadata?.TrialId);
+            Assert.Equal("Selected", savedA.Metadata?.SourceSelection);
+            foreach (string wave in waves)
+            {
+                string metadata = File.ReadAllText(wave + ".json");
+                Assert.DoesNotContain(code, metadata);
+                Assert.DoesNotContain(test.Access, metadata);
+            }
+        }
         Assert.Equal(3, trials[1].GetProperty("b").GetProperty("dsp").GetProperty("subwindowScores").GetArrayLength());
         Assert.Contains("A synthetic endpoint", json);
         Assert.Contains("B synthetic endpoint", json);
@@ -190,6 +212,25 @@ public sealed class LabTests
         var state = await test.Send(b, new("lab-status", SaveAudio: true));
         Assert.Equal(authorized, state.SaveAudio);
         Assert.Equal(aConsent && !bConsent ? "waiting" : "armed", state.Kind);
+    }
+
+    [Fact]
+    public async Task RequestWithoutPeerConsentStopsBeforeEitherCapture()
+    {
+        await using var test = await LocalLab.Start();
+        var a = new SyntheticAudio(16_000, _ => [], TimeSpan.Zero);
+        var b = new SyntheticAudio(16_000, _ => [], TimeSpan.Zero);
+        var output = new PairingOutput();
+        var agent = test.Run(b, output).Receiver("b-test", test.Token);
+        string code = await output.Code.Task.WaitAsync(test.Token);
+        Assert.Equal(1, await test.Run(a, TextWriter.Null).Sender(code, "a-test",
+            new LabOptions("manual", 1, test.Root, 500, null, null) { SaveAudio = true }, null, test.Token));
+        await agent;
+        Assert.Equal(0, a.Starts);
+        Assert.Equal(0, b.Starts);
+        Assert.Empty(Directory.GetFiles(test.Root, "*.wav", SearchOption.AllDirectories));
+        using var report = test.Results();
+        Assert.Equal("AudioSavingNotConsentedByPeerOrUnsupported", report.RootElement.GetProperty("error").GetProperty("code").GetString());
     }
 
     [Fact]
@@ -452,7 +493,7 @@ public sealed class LabTests
         public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<AudioRecording> Capture(ProbeMode mode, string endpoint, ClientClockEpoch epoch, Action started,
-            Action? beforeStart, CancellationToken token)
+            Action? beforeStart, CancellationToken token, bool retainChannels = false)
         {
             beforeStart?.Invoke();
             int attempt = Interlocked.Increment(ref starts);
@@ -471,7 +512,10 @@ public sealed class LabTests
                 return new(data, new(mode == ProbeMode.Capture ? ProbeKind.Microphone : ProbeKind.Loopback,
                     mode == ProbeMode.Capture ? "A synthetic endpoint" : "B synthetic endpoint",
                     endpoint, rate, 1, 0, epoch, new(Guid.NewGuid()), packets))
-                { Format = new(rate, 1, "Synthetic", 32, 32, 4, null, null) };
+                {
+                    Format = new(rate, 1, "Synthetic", 32, 32, 4, null, null),
+                    InterleavedChannels = retainChannels ? data.ToArray() : null
+                };
             }
             finally { Stopped.TrySetResult(); }
         }

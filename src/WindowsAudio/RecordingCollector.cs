@@ -4,7 +4,7 @@ using NAudio.Wave;
 namespace DelayMeasure.WindowsAudio;
 
 /// <summary>Copies the first two front channels before ReleaseBuffer. One channel is selected for the whole clip.</summary>
-internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposable
+internal sealed class RecordingCollector(ClientClockEpoch clockEpoch, bool retainChannels = false) : IDisposable
 {
     public ClientClockEpoch ClockEpoch => clockEpoch;
     public CaptureCounts? Counts { get; set; }
@@ -35,8 +35,12 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposa
         format = waveFormat;
         encoding = pcmEncoding;
         int capacity = (int)Math.Ceiling((duration.TotalSeconds + 0.5) * format.SampleRate);
-        channels = Enumerable.Range(0, Math.Min(format.Channels, 2)).Select(_ => new float[capacity]).ToArray();
-        energy = new double[channels.Length];
+        int frontChannels = Math.Min(format.Channels, 2);
+        int retained = retainChannels ? format.Channels : frontChannels;
+        if (retainChannels && (long)capacity * retained * sizeof(float) > 64 * 1024 * 1024)
+            throw new InvalidOperationException("The selected native format exceeds the diagnostic capture limit.");
+        channels = Enumerable.Range(0, retained).Select(_ => new float[capacity]).ToArray();
+        energy = new double[frontChannels];
     }
 
     public void BreakContinuity() => loss = true;
@@ -53,6 +57,8 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposa
             for (int channel = 0; channel < channels.Length; channel++)
             {
                 int offset = channel * (format.BitsPerSample / 8);
+                bool front = channel < energy.Length;
+                double channelEnergy = front ? energy[channel] : 0;
                 for (int frame = 0; frame < frames; frame++)
                 {
                     float sample = WasapiProbe.ReadSample(bytes[(frame * format.BlockAlign + offset)..], encoding,
@@ -60,8 +66,10 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposa
                     if (!float.IsFinite(sample))
                         throw new InvalidOperationException("WASAPI returned non-finite PCM.");
                     channels[channel][count + frame] = sample;
-                    energy[channel] += sample * sample;
+                    channelEnergy += sample * sample;
                 }
+                if (front)
+                    energy[channel] = channelEnergy;
             }
         }
 
@@ -77,10 +85,19 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposa
             endpointName, endpointId, format.SampleRate, format.Channels, selected, ClockEpoch, streamEpoch,
             packets.ToArray());
         var samples = channels[selected].AsSpan(0, count).ToArray();
+        float[]? interleaved = null;
+        if (retainChannels)
+        {
+            interleaved = new float[count * channels.Length];
+            for (int channel = 0; channel < channels.Length; channel++)
+                for (int frame = 0; frame < count; frame++)
+                    interleaved[frame * channels.Length + channel] = channels[channel][frame];
+        }
         var extensible = format as WaveFormatExtensible;
         return new(samples, timing)
         {
             Counts = Counts,
+            InterleavedChannels = interleaved,
             Format = new(format.SampleRate, format.Channels, encoding.ToString(), format.BitsPerSample,
                 extensible?.ValidBitsPerSample ?? format.BitsPerSample, format.BlockAlign, extensible?.ChannelMask,
                 extensible?.SubFormat)

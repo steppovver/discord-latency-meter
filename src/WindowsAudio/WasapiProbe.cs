@@ -50,9 +50,9 @@ public static class WasapiProbe
 
     public static AudioRecording Record(ProbeMode mode, string endpointId, TimeSpan duration,
         ClientClockEpoch clockEpoch, TextWriter output, CancellationToken cancellation, Action? started = null,
-        Action? beforeStart = null, bool allowNoPackets = false)
+        Action? beforeStart = null, bool allowNoPackets = false, bool retainChannels = false)
     {
-        using var collector = new RecordingCollector(clockEpoch);
+        using var collector = new RecordingCollector(clockEpoch, retainChannels);
         int status = Capture(mode, endpointId, duration, false, output, cancellation, collector, started, beforeStart);
         cancellation.ThrowIfCancellationRequested();
         if (status != 0 && !(allowNoPackets && status == 4))

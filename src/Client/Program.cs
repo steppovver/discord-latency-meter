@@ -18,9 +18,11 @@ internal static class Program
         ["self-test"] = "[synthetic-WAV-directory]",
         ["play"] = "<file.wav> <output-number|ID>",
         ["discord"] = "a|b <number|ID> --consent",
-        ["lab-agent"] = "b <loopback-number|ID> --consent",
+        ["lab-agent"] = "b <loopback-number|ID> --consent [--save-audio [--reports <directory>]]",
         ["lab"] = "a <mic-number|ID> --consent [--rounds 1..30] [--mode manual|playback] " +
-            "[--wav <file.wav> --output <speaker-number|ID> --volume 1..50] [--pause-ms 500..10000] [--reports <directory>]",
+            "[--wav <file.wav> --output <speaker-number|ID> --volume 1..50] [--pause-ms 500..10000] [--reports <directory>] [--save-audio]",
+        ["lab-control"] = "<mic-number|ID> <playback-number|ID> <speech.wav> <volume 1..50> <directory> --consent --save-audio",
+        ["analyze-audio"] = "--a <a.wav> --b <b.wav> --output <analysis.json> [--lab-results <results.json>]",
     };
 
     private static async Task<int> Main(string[] args)
@@ -64,10 +66,18 @@ internal static class Program
                     return 0;
                 case ["discord", var role, var device, "--consent"]:
                     return await DiscordTrial.Run(ParseMode(role), device, cancel.Token);
-                case ["lab-agent", "b", var device, "--consent"]:
-                    return await LabCli.Agent(device, cancel.Token);
+                case ["lab-agent", "b", var device, .. var agentOptions]:
+                    return await LabCli.Agent(device, agentOptions, cancel.Token);
                 case ["lab", "a", var device, .. var options]:
                     return await LabCli.Sender(device, options, cancel.Token);
+                case ["lab-control", var mic, var render, var wav, var volumeText, var root, "--consent", "--save-audio"]:
+                    if (!int.TryParse(volumeText, NumberStyles.None, CultureInfo.InvariantCulture, out int volume))
+                        throw new ArgumentException("Specify the volume as an integer from 1 to 50.");
+                    return await LabControl.Run(mic, render, wav, volume, root, cancel.Token);
+                case ["analyze-audio", "--a", var a, "--b", var b, "--output", var report]:
+                    return AudioAnalysis.Run(a, b, report, cancel.Token);
+                case ["analyze-audio", "--a", var a, "--b", var b, "--output", var report, "--lab-results", var online]:
+                    return AudioAnalysis.Run(a, b, report, cancel.Token, online);
                 default:
                     return Usage(2);
             }

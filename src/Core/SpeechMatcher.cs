@@ -280,7 +280,7 @@ public static partial class SpeechMatcher
         return valid >= MinimumBands ? score / valid : 0;
     }
 
-    private static void Transform(Complex[] data)
+    internal static void Transform(Complex[] data)
     {
         for (int i = 1, j = 0; i < data.Length; i++)
         {

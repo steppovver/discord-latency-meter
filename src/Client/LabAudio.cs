@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using DelayMeasure.Core;
 using DelayMeasure.Protocol;
 using DelayMeasure.WindowsAudio;
@@ -10,16 +11,16 @@ namespace DelayMeasure.Client;
 internal interface ILabAudio
 {
     Task<AudioRecording> Capture(ProbeMode mode, string endpoint, ClientClockEpoch epoch, Action started,
-        Action? beforeStart, CancellationToken token);
+        Action? beforeStart, CancellationToken token, bool retainChannels = false);
 }
 
 internal sealed class LabAudio : ILabAudio
 {
     public Task<AudioRecording> Capture(ProbeMode mode, string endpoint, ClientClockEpoch epoch, Action started,
-        Action? beforeStart, CancellationToken token) => Task.Factory.StartNew(() =>
+        Action? beforeStart, CancellationToken token, bool retainChannels = false) => Task.Factory.StartNew(() =>
         WasapiProbe.Record(mode, endpoint, TimeSpan.FromSeconds(mode == ProbeMode.Capture
                 ? TrialTiming.SourceSeconds : TrialTiming.ReceiverSeconds), epoch, TextWriter.Null, token,
-            started, beforeStart, allowNoPackets: mode == ProbeMode.Loopback),
+            started, beforeStart, allowNoPackets: mode == ProbeMode.Loopback, retainChannels: retainChannels),
         token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }
 
@@ -30,12 +31,16 @@ internal sealed class LabPlayback : IDisposable
 
     private readonly float[] samples;
     private readonly WaveFormat format;
+    public string WaveSha256 { get; }
 
     public LabPlayback(string path, int volumePercent)
     {
         if (volumePercent is < 1 or > MaximumVolumePercent)
             throw new ArgumentException("Playback volume must be from 1 to 50 percent.");
-        using var wav = new WaveFileReader(path);
+        using var file = File.OpenRead(path);
+        WaveSha256 = Convert.ToHexString(SHA256.HashData(file));
+        file.Position = 0;
+        using var wav = new WaveFileReader(file);
         var sourceFormat = wav.WaveFormat;
         if (sourceFormat is WaveFormatExtensible extensible)
             sourceFormat = extensible.ToStandardWaveFormat();

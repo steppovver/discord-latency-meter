@@ -63,8 +63,71 @@ try {
 
 - В `b.dsp.alignment` файла `results.json` смотрите `globalOffsetMs` и `subwindows`. Глобальное смещение и позиции обоих локальных пиков в каждой трети указывают, куда от начала записи B попало бы **начало всего выбранного эталона A**. `referenceCenterMs` отсчитывается от начала эталона A. `deltaFromGlobalMs` — локальное смещение минус глобальное. Это координаты DSP, часы A и B здесь ещё не сведены.
 - `subwindowSpreadMs` — размах глобальной и трёх локальных позиций. При размахе свыше 15 мс и достаточном сходстве всех третей проба получает `NonStationary` без проекции маркера B. `peakSeparation` — разность scores двух локальных максимумов, когда найден второй. У максимума на границе поиска неизвестно продолжение кривой за пределами `searchScores`. Сводка показывает те же данные. По трём пикам нельзя надёжно оценить растяжение или установить причину расхождения.
-- Новые поля в отчёте A требуют сборок A, B и сервера с поддержкой `alignment`. Подпротокол остаётся `delay-meter.lab.v1`. Прежний сервер продолжит пропускать серии и прежние поля, а `alignment` отбросит при пересылке.
+- Новые поля в отчёте A требуют сборок A, B и сервера с поддержкой `alignment`. Публичный сервер обновлён. Подпротокол остаётся `delay-meter.lab.v1`.
 - Для проверки причины сравните один и тот же WAV в цифровом контроле без Discord и в согласованном звонке. Если отказ повторяется, сопоставьте исходные кадры захватов независимо от полосовой огибающей. Записывайте отдельные диагностические захваты только при согласии и храните их приватно.
+
+## Полевой DSP-эксперимент с VB-CABLE
+
+Распакуйте один архив на оба ПК. Используйте один `speech.wav` и уровень `50` в обоих сценариях. На A подтвердите `list mic` → 2 CABLE Output и `list loopback` → 2 CABLE Input. На B подтвердите `list loopback` → 3 High Definition Audio Device. Уберите другие источники с этих endpoints. Сохранение захватывает всё, что попало на выбранные устройства во время окна, поэтому явно согласуйте и захват, и хранение со всеми участниками.
+
+**Цифровой контроль на A, без Discord.** Закройте Discord или отключите его от CABLE. Команда запускает оба WASAPI-потока до воспроизведения. Capture A — CABLE Output, второй файл — loopback CABLE Input на том же ПК. Команда печатает оба пути.
+
+```powershell
+& .\DelayMeter.exe lab-control 2 2 .\speech.wav 50 .\lab-audio\control --consent --save-audio
+$control = Get-ChildItem .\lab-audio\control -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$ca = Get-ChildItem $control.FullName -Filter '*-a.wav' | Select-Object -First 1
+$cb = Get-ChildItem $control.FullName -Filter '*-b.wav' | Select-Object -First 1
+$controlJson = Join-Path $control.FullName 'analysis.json'
+& .\DelayMeter.exe analyze-audio --a $ca.FullName --b $cb.FullName --output $controlJson
+```
+
+**Звонок.** Выберите в Discord CABLE Output на A и High Definition Audio Device на B. На обоих ПК задайте `DLM_SERVER` и `DLM_TOKEN` как в разделе сетевой пробы. На B запустите агент и приватно передайте одноразовый код на A.
+
+```powershell
+# B
+& .\DelayMeter.exe lab-agent b 3 --consent --save-audio --reports .\lab-audio\receiver
+```
+
+```powershell
+# A
+$pair = Read-Host 'Одноразовый lab-код от B' -AsSecureString
+$env:DLM_LAB_CODE = [System.Net.NetworkCredential]::new('', $pair).Password
+Remove-Variable pair
+try {
+    & .\DelayMeter.exe lab a 2 --rounds 3 --mode playback --wav .\speech.wav --output 2 --volume 50 --consent --save-audio --reports .\lab-audio\discord
+} finally {
+    Remove-Item Env:DLM_LAB_CODE -ErrorAction SilentlyContinue
+}
+```
+
+Оба клиента должны явно задать `--consent --save-audio`. При запросе A без согласия B захват не начнётся. При обычном запуске WAV не создаются. Файлы `<trialId>-a.wav` и `<trialId>-b.wav` остаются на своих ПК под одинаковой папкой идентификатора серии. Это float32 WAV с исходной частотой, количеством каналов и последовательностью полученных WASAPI-кадров. При пропуске пакета отсутствующие кадры не восстанавливаются. Соседний `.wav.json` содержит SHA-256, число кадров, QPC-метки пакетов в единицах по 100 нс с локальной эпохой, флаги, счётчики и выбранный DSP-канал. На A сохраняются координаты и хеш эталона, а для playback — SHA-256 исходного WAV и уровень.
+
+Перенесите с B на A пары `*-b.wav` и `*-b.wav.json` приватным локальным способом после согласования. Положите их рядом с соответствующими A WAV и `results.json` в папке серии A. Приложение не передаёт эти файлы через VPS. Один файл анализа для каждой полной пары и один отчёт для передачи:
+
+```powershell
+$run = Get-ChildItem .\lab-audio\discord -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$results = Join-Path $run.FullName 'results.json'
+Get-ChildItem $run.FullName -Filter '*-a.wav' | ForEach-Object {
+    $id = $_.BaseName -replace '-a$', ''
+    $bw = Join-Path $run.FullName "$id-b.wav"
+    if (Test-Path -LiteralPath $bw) {
+        & .\DelayMeter.exe analyze-audio --a $_.FullName --b $bw --output (Join-Path $run.FullName "$id-analysis.json") --lab-results $results
+        if ($LASTEXITCODE) { throw "Analysis failed for $id" }
+    }
+}
+& .\field-report.ps1 -Control $controlJson -LabRun $run.FullName -Output .\field-report.json
+```
+
+`field-report.json` включает контроль, исходные числовые отчёты и результаты анализа попыток. Поле `samePlaybackAsControl` сверяет SHA-256 исходного WAV и уровень. У попытки с отсутствующей парой `offlineAnalysis` пуст. Передавайте этот JSON без WAV и пакетных sidecar, если для следующего анализа достаточно числовых данных.
+
+**Как различать гипотезы.**
+
+- **A · `LogBandDisagreesWithStableWaveform`.** Log-band отвергает пробу, а все три области имеют поддержку независимых зондов и общий разброс ≤2 мс. Пакетные опоры непрерывны внутри проверенных интервалов. Сравните с контролем и посмотрите `logBand`, `waveform` и `waveformMinusLogBandMs` в каждой трети. Это свидетельство расхождения признаков в проверенных областях.
+- **B · `WaveformLagStepSupported`.** По обе стороны перехода есть как минимум по два независимо найденных устойчивых зонда, суммарный разброс >5 мс, опоры непрерывны. Отрицательный `stepMs` совместим с пропуском, положительный — со вставкой или повтором. Для подтверждения повторения проверьте сам участок WAV между зондами. `VariableWaveformAlignment` указывает на разброс без подтверждённой ступени. Сравните локальный контроль с звонком до вывода о месте возникновения деформации.
+- **C · `WaveformInconclusive`.** Пик слабый, широкий, на границе или неоднозначный либо зондов недостаточно. Позиции неподдержанных пиков пусты. `CaptureContinuityUnverified` означает, что сравнение PCM возможно, но отсутствуют нужные пакетные опоры для вывода о захвате.
+- **D · `CaptureOrReferenceIssue`.** Проверьте `continuousA/B`, совпадение отбора и SHA-256 эталона, воспроизведение `alignment` из онлайн-отчёта и пакетные флаги в соответствующем sidecar. При нарушении опор внутри проверяемого участка вывод о деформации тракта откладывается.
+
+Позиции относятся к началу вырезанного эталона A на шкале PCM B. Из этих позиций не вычисляется задержка между ПК. Анализ не меняет 15 мс, score/margin, 100 мс и решение исходной пробы.
 
 ## Реальные записи и локальное сопоставление без сервера
 
