@@ -65,6 +65,17 @@ Receive-Job $job -Wait -AutoRemoveJob
 
 ## Linux VPS с Docker и TLS
 
+На `79.141.174.15` используется [deploy/compose.host-proxy.yaml](deploy/compose.host-proxy.yaml) из `/opt/delay-meter`. Он запускает только приложение. Действующий Caddy обслуживает `delaymeter.steppovver.site`, автоматически продлевает TLS-сертификат и проксирует запросы на `127.0.0.1:18082`. Файл `/opt/delay-meter/.env` принадлежит `root` и имеет права `0600`. Для проверки установки на VPS выполните:
+
+```bash
+cd /opt/delay-meter
+docker compose -f deploy/compose.host-proxy.yaml config --quiet
+docker compose -f deploy/compose.host-proxy.yaml ps
+curl --fail --show-error https://delaymeter.steppovver.site/health
+```
+
+### Отдельная установка с Caddy в Compose
+
 Нужны Docker с Compose, уже настроенное DNS-имя, указывающее на VPS, и открытые входящие TCP-порты 80 и 443 для Caddy. Из PowerShell можно открыть SSH, указав свои учётные данные. Приглашение на пробу и токен сервера передаются участнику отдельно, по приватному каналу.
 
 ```powershell
@@ -91,12 +102,31 @@ printf 'Токен для двух клиентов: %s\n' "$DLM_TOKEN"
 
 В приватном звонке выберите в Discord физический микрофон A и конечный выход B в **Voice & Video**. Закройте постороннее воспроизведение и локальный мониторинг на B. B может выключить передачу своего микрофона в звонок. Для первой серии используйте прямой маршрут. Если включён Push-to-Talk, удерживайте кнопку до и после фразы. [Настройки голоса Discord](https://support.discord.com/hc/en-us/articles/360045138471-Discord-Voice-and-Video-Troubleshooting-Guide)
 
-На **обоих** ПК задайте адрес и токен в том же окне PowerShell, из которого запустите приложение.
+На **обоих** ПК проверьте HTTPS и задайте адрес в том же окне PowerShell, из которого запустите приложение. Ответ проверки должен быть `ok`. Клиент сам добавляет `/session/a` или `/session/b` к базовому адресу.
 
 ```powershell
-$env:DLM_SERVER = Read-Host 'Адрес WSS вида wss://ваш-домен[:порт]'
+curl.exe --fail --show-error --max-time 15 https://delaymeter.steppovver.site/health
+$env:DLM_SERVER = 'wss://delaymeter.steppovver.site'
+```
+
+Владелец с SSH-доступом может загрузить токен прямо в окружение текущего PowerShell. Команда не выводит токен на экран и не подставляет его в историю команд.
+
+```powershell
+$token = ssh -o BatchMode=yes -o ConnectTimeout=10 root@79.141.174.15 "sed -n 's/^DLM_TOKEN=//p' /opt/delay-meter/.env"
+if ($LASTEXITCODE -ne 0 -or $token -cnotmatch '^[0-9a-f]{64}$') {
+    Remove-Variable token
+    throw 'Could not load the DelayMeter access token.'
+}
+$env:DLM_TOKEN = $token
+Remove-Variable token
+```
+
+Если у второго ПК нет SSH-доступа, передайте токен участнику через приватный канал или менеджер секретов. Получатель вводит его скрыто:
+
+```powershell
 $secret = Read-Host 'Токен доступа с VPS' -AsSecureString
 $env:DLM_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+Remove-Variable secret
 ```
 
 На **A** запустите и приватно передайте B код из строки `Invitation for B`.
@@ -116,6 +146,8 @@ Remove-Item Env:DLM_INVITE
 
 Когда **A** предложит нажать Enter, убедитесь, что оба участника согласны на тест, и нажмите Enter. Сразу после подсказки `Speak now` произнесите один раз короткую фразу вроде «Синий поезд прибыл». A записывает две секунды, B держит окно loopback девять секунд. Каждая команда `discord` рассчитана на одну попытку. Для повтора откройте новую сессию и используйте другую фразу. Ctrl+C прерывает попытку.
 
+После последней пробы выполните на обоих ПК `Remove-Item Env:DLM_TOKEN` или закройте окно PowerShell.
+
 B показывает результат DSP отдельно от состояния часов. При принятом совпадении и подходящих картах Core выводится экспериментальная оценка между метками выбранных WASAPI endpoints и условный интервал часов. Общая неопределённость DSP и аудиометок пока неизвестна. При разрыве, слабом или неоднозначном совпадении, невалидной карте или интервале вне 0–3000 мс оценка не выводится. Режим `discord` не создаёт WAV. После завершения обоих захватов VPS пересылает один эталон A, 1,5 с mono PCM16, через память; B сопоставляет его локально. При физическом микрофоне эталон может содержать звук до шумоподавления.
 
 ## Сравнение NVIDIA Broadcast
@@ -123,5 +155,18 @@ B показывает результат DSP отдельно от состоя
 1. **Микрофон A.** В Broadcast выберите тот же физический микрофон и включите требуемый эффект. В Discord укажите вход `Microphone (NVIDIA Broadcast)`. Команду на A оставьте с тем же `$mic`.
 2. **Выход B, если нужен его эффект.** В Broadcast выберите те же конечные наушники или колонки. В Discord укажите выход `Speakers (NVIDIA Broadcast)`. Команда на B по-прежнему использует `$out` конечных наушников или колонок.
 3. **Сравнение.** Сначала изменяйте один эффект за раз. Для теста на том же виртуальном маршруте выключите эффекты в Broadcast и повторите. Для прямого обхода выберите физический вход и выход в Discord и запишите такой режим отдельной серией. Сохраняйте границы захвата, настройки Discord и уровень. Отдельно запишите принятые пробы и отказы. Сильно изменённый сигнал может получить `WeakMatch`, `Ambiguous` или другой отказ. [Руководство NVIDIA Broadcast](https://www.nvidia.com/en-gb/geforce/guides/broadcast-app-setup-guide/)
+
+После настройки маршрута Broadcast повторите команды с теми же физическими устройствами и новым приглашением:
+
+```powershell
+# ПК A
+& $meter discord a $mic --consent
+
+# ПК B, в отдельном окне с настроенными DLM_SERVER и DLM_TOKEN
+$invite = Read-Host 'Новое приглашение от A' -AsSecureString
+$env:DLM_INVITE = [System.Net.NetworkCredential]::new('', $invite).Password
+& $meter discord b $out --consent
+Remove-Item Env:DLM_INVITE
+```
 
 Контрольная проба с выключенной передачей A в Discord должна дать отказ на B. Сохраняйте для истории режимы и диагностические строки. Голосовые записи, токены и приглашения храните отдельно от репозитория.

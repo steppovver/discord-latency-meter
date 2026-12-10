@@ -1,0 +1,31 @@
+name: delay-meter
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file: ../.env
+    environment:
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
+    ports:
+      - "127.0.0.1:18082:8080"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    mem_limit: 128m
+    memswap_limit: 128m
+    ulimits:
+      core: 0
+    init: true
+    stop_grace_period: 35s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
