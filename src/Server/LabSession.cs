@@ -15,7 +15,7 @@ internal sealed class LabSession : IDisposable
     private Guid active;
     private LabReceiver? receiver;
     private ClientBuild? receiverBuild;
-    private bool joined, running, ending, acknowledged, disposed;
+    private bool joined, running, ending, acknowledged, disposed, receiverAllowsSave, saveAudio;
 
     public LabSession() => Token = lifetime.Token;
 
@@ -52,12 +52,15 @@ internal sealed class LabSession : IDisposable
                 case "lab-status":
                     if (sender)
                         return (new(acknowledged ? "acknowledged" : receiverBuild is null ? "waiting" : "prepared",
-                            RunId: Id, Build: receiverBuild), null);
-                    return (new(ending ? "ended" : running ? "armed" : "waiting", TrialId: active, RunId: Id), null);
+                            RunId: Id, Build: receiverBuild, SaveAudio: receiverAllowsSave), null);
+                    return (new(ending ? "ended" : running ? "armed" : "waiting", TrialId: active, RunId: Id,
+                        SaveAudio: running && saveAudio), null);
                 case "lab-prepare" when !sender && receiverBuild is null && request.Build is not null:
                     receiverBuild = request.Build;
+                    receiverAllowsSave = request.SaveAudio;
                     return (new("ok"), null);
                 case "lab-start" when sender && joined && receiverBuild is not null && !ending && trial is null &&
+                    (!request.SaveAudio || receiverAllowsSave) &&
                     request.TrialId != Guid.Empty && used.Count < LabProtocol.MaximumRounds && used.Add(request.TrialId):
                     trial = new(Wire.Subprotocol);
                     active = request.TrialId;
@@ -66,7 +69,8 @@ internal sealed class LabSession : IDisposable
                     trial.Handle(true, new("arm"), epoch);
                     trialDeadline = trial.Token.Register(End);
                     running = true;
-                    return (new("ok", TrialId: active), null);
+                    saveAudio = request.SaveAudio;
+                    return (new("ok", TrialId: active, SaveAudio: saveAudio), null);
                 case "lab-end" when sender && trial is null && !ending:
                     ending = true;
                     return (new("ok"), null);

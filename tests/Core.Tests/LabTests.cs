@@ -143,6 +143,12 @@ public sealed class LabTests
         Assert.Equal("NonStationary", dsp.GetProperty("status").GetString());
         Assert.Equal(35, dsp.GetProperty("subwindowSpreadMs").GetInt32());
         var alignment = dsp.GetProperty("alignment");
+        int start = trial.GetProperty("a").GetProperty("reference").GetProperty("startSample16kHz").GetInt32();
+        var wireReference = Pcm16.Decode(Pcm16.Encode(source.AsSpan(start, SpeechMatcher.ReferenceSamples).ToArray()));
+        var expected = SpeechMatcher.Match(wireReference, receiver, test.Token).Alignment;
+        Assert.NotNull(expected);
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(expected,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)), alignment));
         Assert.True(alignment.GetProperty("globalOffsetMs").GetInt32() > 0);
         Assert.All(alignment.GetProperty("subwindows").EnumerateArray(), window =>
         {
@@ -162,6 +168,28 @@ public sealed class LabTests
         Assert.Contains("Third 3, reference center", summary);
         Assert.Contains("second peak", summary);
         Assert.Contains("Search scores", summary);
+    }
+
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    public async Task ServerAuthorizesRetentionOnlyForConsentingPair(bool bConsent, bool aConsent, bool authorized)
+    {
+        await using var test = await LocalLab.Start();
+        using var b = await test.Connect("b");
+        var welcome = await test.Read(b);
+        using var a = await test.Connect("a", welcome.Text);
+        await test.Read(a);
+        Assert.Equal("ok", (await test.Send(b, new("lab-prepare", Build: LabReport.Build, SaveAudio: bConsent))).Kind);
+        Assert.Equal(bConsent, (await test.Send(a, new("lab-status"))).SaveAudio);
+        var id = Guid.NewGuid();
+        var response = await test.Send(a, new("lab-start", TrialId: id, SaveAudio: aConsent));
+        Assert.Equal(aConsent && !bConsent ? "error" : "ok", response.Kind);
+        Assert.Equal(authorized, response.SaveAudio);
+        var state = await test.Send(b, new("lab-status", SaveAudio: true));
+        Assert.Equal(authorized, state.SaveAudio);
+        Assert.Equal(aConsent && !bConsent ? "waiting" : "armed", state.Kind);
     }
 
     [Fact]
