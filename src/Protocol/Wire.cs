@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using DelayMeasure.Core;
 
 namespace DelayMeasure.Protocol;
@@ -9,7 +10,11 @@ namespace DelayMeasure.Protocol;
 // Monotonic fields are Int64 nanoseconds in their declared clock epoch.
 // Center is the index on A's original 16 kHz recording grid, including the crop offset.
 public sealed record Message(string Kind, Guid Epoch = default, ulong Seq = 0, long T1 = 0, long T2 = 0,
-    long T3 = 0, string? Text = null, ServerTimeProjection? Projection = null, int Center = 0);
+    long T3 = 0, string? Text = null, ServerTimeProjection? Projection = null, int Center = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Guid TrialId = default,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LabReceiver? Receiver = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Guid RunId = default,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ClientBuild? Build = null);
 
 public static class Wire
 {
@@ -24,9 +29,9 @@ public static class Wire
     public static bool SecretEquals(string a, string b) =>
         CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
 
-    public static async Task<Message> ReadMessage(WebSocket socket, CancellationToken token)
+    public static async Task<Message> ReadMessage(WebSocket socket, CancellationToken token, int limit = MetadataLimit)
     {
-        byte[] bytes = await Read(socket, WebSocketMessageType.Text, MetadataLimit, token);
+        byte[] bytes = await Read(socket, WebSocketMessageType.Text, limit, token);
         return JsonSerializer.Deserialize<Message>(bytes) is { Kind.Length: > 0 } message
             ? message : throw new InvalidDataException("Empty session message.");
     }

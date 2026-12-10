@@ -25,6 +25,11 @@ internal sealed class ProbeDiagnostics(AudioStreamEpoch streamEpoch, ClientClock
     public int WaitTimeouts { get; set; }
     public int EmptyReads { get; set; }
 
+    public CaptureCounts Snapshot() => new(packets, ValidPackets, silent, discontinuities, timestampErrors,
+        bufferErrors, Count(AudioContinuity.FrameGap), Count(AudioContinuity.FrameOverlap),
+        Count(AudioContinuity.NonIncreasingTime), EmptyReads, WaitTimeouts, negativeAges,
+        ValidPackets > 0 ? minAgeMs : null, ValidPackets > 0 ? maxAgeMs : null);
+
     public void BufferError()
     {
         bufferErrors++;

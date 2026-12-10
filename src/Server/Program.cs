@@ -15,6 +15,7 @@ var epoch = new ServerClockEpoch(Guid.NewGuid());
 var sessions = new ConcurrentDictionary<string, Trial>();
 using var capacity = new SemaphoreSlim(16);
 app.MapGet("/health", () => Results.Text("ok"));
+LabEndpoint.Map(app, epoch, accessToken);
 app.MapGet("/session/{role}", async (HttpContext context, string role) =>
 {
     if (!Wire.SecretEquals(context.Request.Headers.Authorization.ToString(), "Bearer " + accessToken))

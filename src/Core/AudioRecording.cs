@@ -53,4 +53,15 @@ public sealed record RecordingTiming(ProbeKind Kind, string EndpointName, string
 
 public enum ProbeKind { Microphone, Loopback }
 
-public sealed record AudioRecording(float[] Samples, RecordingTiming Timing);
+public sealed record AudioRecording(float[] Samples, RecordingTiming Timing)
+{
+    public CaptureFormat? Format { get; init; }
+    public CaptureCounts? Counts { get; init; }
+}
+
+public sealed record CaptureFormat(int SampleRateHz, int Channels, string Encoding, int ContainerBits, int ValidBits,
+    int BlockAlignBytes, int? ChannelMask, Guid? Subtype);
+
+public sealed record CaptureCounts(int Packets, int ValidTimestamps, int SilentPackets, int DataDiscontinuities,
+    int TimestampErrors, int BufferErrors, int FrameGaps, int FrameOverlaps, int NonIncreasingQpc, int EmptyReads,
+    int WaitTimeouts, int NegativeReadAges, double? MinimumReadAgeMs, double? MaximumReadAgeMs);

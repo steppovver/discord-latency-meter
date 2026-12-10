@@ -50,12 +50,12 @@ public static class WasapiProbe
 
     public static AudioRecording Record(ProbeMode mode, string endpointId, TimeSpan duration,
         ClientClockEpoch clockEpoch, TextWriter output, CancellationToken cancellation, Action? started = null,
-        Action? beforeStart = null)
+        Action? beforeStart = null, bool allowNoPackets = false)
     {
         using var collector = new RecordingCollector(clockEpoch);
         int status = Capture(mode, endpointId, duration, false, output, cancellation, collector, started, beforeStart);
         cancellation.ThrowIfCancellationRequested();
-        if (status != 0)
+        if (status != 0 && !(allowNoPackets && status == 4))
             throw new InvalidOperationException("No usable WASAPI packets. Check the endpoint, microphone permissions and active playback.");
         return collector.Build();
     }
@@ -118,6 +118,7 @@ public static class WasapiProbe
         }
         finally
         {
+            collector?.Counts = diagnostics.Snapshot();
             diagnostics.Write(output);
         }
 

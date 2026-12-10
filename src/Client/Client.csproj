@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="DelayMeasure.Core.Tests" />
     <ProjectReference Include="../WindowsAudio/WindowsAudio.csproj" />
     <ProjectReference Include="../Protocol/Protocol.csproj" />
   </ItemGroup>

@@ -4,7 +4,8 @@ using DelayMeasure.Protocol;
 
 namespace DelayMeasure.Client;
 
-internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch serverEpoch, ClientClockEpoch clientEpoch)
+internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch serverEpoch, ClientClockEpoch clientEpoch,
+    bool lab = false)
     : IDisposable
 {
     private readonly SemaphoreSlim io = new(1);
@@ -12,6 +13,8 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
     private readonly SyncEstimator clock = new(clientEpoch, serverEpoch, () => MonotonicClock.ReadClient(clientEpoch), new());
     private ulong sequence;
     private SyncSampleStatus? syncFailure;
+    private readonly Queue<SyncExchange> exchanges = new();
+    public ClientClockEpoch ClientEpoch => clientEpoch;
 
     public async Task Synchronize(CancellationToken token)
     {
@@ -30,6 +33,12 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
                 lock (clockGate)
                 {
                     var status = clock.Add(new(seq, t1, new(serverEpoch, reply.T2), new(serverEpoch, reply.T3), t4));
+                    if (lab)
+                    {
+                        exchanges.Enqueue(new(seq, t1.Nanoseconds, reply.T2, reply.T3, t4.Nanoseconds, status.ToString()));
+                        if (exchanges.Count > 96)
+                            exchanges.Dequeue();
+                    }
                     if (status != SyncSampleStatus.Accepted && syncFailure is null)
                     {
                         syncFailure = status;
@@ -120,16 +129,20 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
         try
         {
             using var deadline = ExchangeDeadline(token);
-            if ((await Exchange(offer, deadline.Token)).Kind != "upload")
+            var authorization = await Exchange(offer, deadline.Token);
+            if (authorization.Receiver?.Fault is not null)
+                throw new LabReceiverFailedException(authorization.Receiver);
+            if (authorization.Kind != "upload")
                 throw new InvalidDataException("The server did not authorize the reference clip upload.");
             await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Binary, true, deadline.Token);
-            if ((await Wire.ReadMessage(socket, deadline.Token)).Kind != "stored")
+            var stored = await ReadMessage(deadline.Token);
+            if (stored.Kind != "stored" || stored.TrialId != offer.TrialId)
                 throw new InvalidDataException("The server did not acknowledge the reference clip upload.");
         }
         finally { io.Release(); }
     }
 
-    public async Task<(Message Metadata, byte[]? Audio)> AwaitReference(CancellationToken token)
+    public async Task<(Message Metadata, byte[]? Audio)> AwaitReference(CancellationToken token, Guid trialId = default)
     {
         while (true)
         {
@@ -137,7 +150,7 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
             try
             {
                 using var deadline = ExchangeDeadline(token);
-                var reply = await Exchange(new("reference"), deadline.Token);
+                var reply = await Exchange(new("reference", TrialId: trialId), deadline.Token);
                 if (reply.Kind == "reference" && reply.Epoch == serverEpoch.Id)
                     return (reply, await Wire.ReadReference(socket, deadline.Token));
                 if (reply.Kind == "source-rejected" && reply.Epoch == serverEpoch.Id)
@@ -171,11 +184,49 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
     private async Task<Message> Exchange(Message request, CancellationToken token)
     {
         await Wire.WriteMessage(socket, request, token);
-        var reply = await Wire.ReadMessage(socket, token);
+        var reply = await ReadMessage(token);
         if (reply.Kind == "error")
-            throw new InvalidDataException(reply.Text ?? "The server rejected the request.");
+            throw new InvalidDataException(lab ? "The lab server rejected the request." :
+                reply.Text ?? "The server rejected the request.");
+        if (request.TrialId != Guid.Empty && reply.TrialId != request.TrialId)
+            throw new InvalidDataException("The server returned a different trial ID.");
         return reply;
     }
 
+    private Task<Message> ReadMessage(CancellationToken token) =>
+        Wire.ReadMessage(socket, token, lab ? LabProtocol.MetadataLimit : Wire.MetadataLimit);
+
+    public async Task<LabClock> LabProjection(LocalTimestamp? marker, CancellationToken token)
+    {
+        LabClock snapshot;
+        for (int attempt = 0; ; attempt++)
+        {
+            lock (clockGate)
+            {
+                var status = clock.GetMap(out var map);
+                ServerTimeProjection? projection = null;
+                ClockAnchorSupport? support = null;
+                string diagnostic = syncFailure?.ToString() ?? status.ToString();
+                if (marker is { } stamp && syncFailure is null && status == ClockSyncStatus.Ready)
+                {
+                    var projected = map!.TryProject(stamp, out var bounds, out support);
+                    diagnostic = projected.ToString();
+                    if (projected == ClockProjectionStatus.Success)
+                        projection = bounds;
+                }
+                snapshot = new(diagnostic, clientEpoch.Id, serverEpoch.Id, marker, projection, map?.Statistics,
+                    support, map?.Version, exchanges.ToArray());
+            }
+            if (marker is null || attempt >= 9 || snapshot.Status is not ("WarmingUp" or "Unbracketed"))
+                return snapshot;
+            await Task.Delay(250, token);
+        }
+    }
+
     public void Dispose() => io.Dispose();
+}
+
+internal sealed class LabReceiverFailedException(LabReceiver receiver) : Exception
+{
+    public LabReceiver Receiver { get; } = receiver;
 }

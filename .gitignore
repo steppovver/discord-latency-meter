@@ -6,6 +6,7 @@ TestResults/
 
 .codex/config.toml
 artifacts/
+lab-results/
 *.wav
 *.wav.json
 .env

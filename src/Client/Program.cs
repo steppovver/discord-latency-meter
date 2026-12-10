@@ -18,6 +18,9 @@ internal static class Program
         ["self-test"] = "[synthetic-WAV-directory]",
         ["play"] = "<file.wav> <output-number|ID>",
         ["discord"] = "a|b <number|ID> --consent",
+        ["lab-agent"] = "b <loopback-number|ID> --consent",
+        ["lab"] = "a <mic-number|ID> --consent [--rounds 1..30] [--mode manual|playback] " +
+            "[--wav <file.wav> --output <speaker-number|ID> --volume 1..50] [--pause-ms 500..10000] [--reports <directory>]",
     };
 
     private static async Task<int> Main(string[] args)
@@ -61,6 +64,10 @@ internal static class Program
                     return 0;
                 case ["discord", var role, var device, "--consent"]:
                     return await DiscordTrial.Run(ParseMode(role), device, cancel.Token);
+                case ["lab-agent", "b", var device, "--consent"]:
+                    return await LabCli.Agent(device, cancel.Token);
+                case ["lab", "a", var device, .. var options]:
+                    return await LabCli.Sender(device, options, cancel.Token);
                 default:
                     return Usage(2);
             }

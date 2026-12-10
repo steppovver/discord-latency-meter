@@ -196,7 +196,7 @@ public sealed class SessionTests
         return await Wire.ReadMessage(socket, token);
     }
 
-    private static async Task<(Process Process, Uri Address)> StartServer(string access, CancellationToken token)
+    internal static async Task<(Process Process, Uri Address)> StartServer(string access, CancellationToken token)
     {
         var output = new DirectoryInfo(AppContext.BaseDirectory);
         var directory = output;

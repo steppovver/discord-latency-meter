@@ -48,9 +48,15 @@ public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 Lowe
         out ClockDelay delay) => TryMeasure(sender, receiver, out delay, out _);
 
     public static ClockProjectionStatus TryMeasure(ServerTimeProjection sender, ServerTimeProjection receiver,
-        out ClockDelay delay, out ClockDelayDiagnostics diagnostics)
+        out ClockDelay delay, out ClockDelayDiagnostics diagnostics) =>
+        TryMeasure(sender, receiver, out delay, out diagnostics, out _);
+
+    /// <summary>Also returns diagnostic bounds when both projections are valid but too wide.</summary>
+    public static ClockProjectionStatus TryMeasure(ServerTimeProjection sender, ServerTimeProjection receiver,
+        out ClockDelay delay, out ClockDelayDiagnostics diagnostics, out ClockDelay? unacceptedDelay)
     {
         delay = default;
+        unacceptedDelay = null;
         var epoch = sender.Estimate.Epoch;
         if (epoch.Id == Guid.Empty || sender.Lower.Epoch != epoch || sender.Upper.Epoch != epoch ||
             receiver.Estimate.Epoch != epoch || receiver.Lower.Epoch != epoch || receiver.Upper.Epoch != epoch)
@@ -70,6 +76,7 @@ public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 Lowe
         if (width > MaximumCombinedWidthNanoseconds)
         {
             diagnostics = new(ClockDelayRejection.CombinedWidthExceeded, width);
+            unacceptedDelay = new((Int128)receiver.Estimate.Nanoseconds - sender.Estimate.Nanoseconds, lower, upper);
             return ClockProjectionStatus.ClockUncertain;
         }
         diagnostics = new(ClockDelayRejection.None, width);

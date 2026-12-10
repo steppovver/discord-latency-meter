@@ -7,6 +7,7 @@ namespace DelayMeasure.WindowsAudio;
 internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposable
 {
     public ClientClockEpoch ClockEpoch => clockEpoch;
+    public CaptureCounts? Counts { get; set; }
 
     private string endpointName = "", endpointId = "";
     private ProbeMode mode;
@@ -76,7 +77,14 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposa
             endpointName, endpointId, format.SampleRate, format.Channels, selected, ClockEpoch, streamEpoch,
             packets.ToArray());
         var samples = channels[selected].AsSpan(0, count).ToArray();
-        return new(samples, timing);
+        var extensible = format as WaveFormatExtensible;
+        return new(samples, timing)
+        {
+            Counts = Counts,
+            Format = new(format.SampleRate, format.Channels, encoding.ToString(), format.BitsPerSample,
+                extensible?.ValidBitsPerSample ?? format.BitsPerSample, format.BlockAlign, extensible?.ChannelMask,
+                extensible?.SubFormat)
+        };
     }
 
     public void Dispose()
