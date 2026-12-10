@@ -12,3 +12,14 @@ lab-audio/
 *.wav.json
 .env
 .env.*
+*.dpapi
+*.dmp
+*.exe
+*.zip
+*.tar
+*.tar.gz
+*.pfx
+*.p12
+*.key
+*.pem
+*.token

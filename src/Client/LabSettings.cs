@@ -38,7 +38,6 @@ internal sealed record LabSettings(string? Role = null, string? Server = null, S
 internal sealed class SettingsStore(string root)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
-    public const string DefaultServer = "wss://delaymeter.steppovver.site";
     public static SettingsStore Local() => new(Path.Combine(
         Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DelayMeter"));
@@ -76,7 +75,7 @@ internal sealed class SettingsStore(string root)
     public (Uri Server, string Token) Connection(LabSettings? settings = null, Func<string, string?>? environment = null)
     {
         environment ??= Environment.GetEnvironmentVariable;
-        var uri = ParseServer(environment("DLM_SERVER") ?? (settings ?? Load()).Server ?? DefaultServer);
+        var uri = ParseServer(environment("DLM_SERVER") ?? (settings ?? Load()).Server ?? ReleaseDefaults.Server);
         var access = environment("DLM_TOKEN") ?? ReadToken() ?? ReleaseDefaults.Token;
         if (string.IsNullOrWhiteSpace(access))
             throw new ArgumentException("Run DelayMeter setup or set DLM_TOKEN to the server's access token.");

@@ -1,8 +1,13 @@
+using System.Reflection;
+
 namespace DelayMeasure.Client;
 
 internal static class ReleaseDefaults
 {
     internal static string? Token { get; } = ReadToken();
+    internal static string? Server { get; } = typeof(ReleaseDefaults).Assembly
+        .GetCustomAttributes<AssemblyMetadataAttribute>()
+        .FirstOrDefault(attribute => attribute.Key == "DelayMeterServer")?.Value;
 
     private static string? ReadToken()
     {

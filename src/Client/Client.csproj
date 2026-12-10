@@ -11,6 +11,8 @@
     <EmbeddedResource Include="RussianTestPhrase.txt" />
     <EmbeddedResource Include="$(DelayMeterReleaseTokenFile)" LogicalName="DelayMeasure.ReleaseToken"
                       Condition="'$(Configuration)' == 'Release' and '$(DelayMeterReleaseTokenFile)' != ''" />
+    <AssemblyMetadata Include="DelayMeterServer" Value="$(DelayMeterReleaseServer)"
+                      Condition="'$(Configuration)' == 'Release' and '$(DelayMeterReleaseServer)' != ''" />
     <None Include="../../tools/field-report.ps1" Link="field-report.ps1" CopyToPublishDirectory="PreserveNewest"
           Condition="'$(PublishSingleFile)' != 'true'" />
     <InternalsVisibleTo Include="DelayMeasure.Core.Tests" />

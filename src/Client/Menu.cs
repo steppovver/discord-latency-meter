@@ -85,7 +85,8 @@ internal static class Menu
         Console.WriteLine("1. Микрофон для живого голоса");
         Console.WriteLine("2. Устройства и WAV для тестовой записи");
         Console.WriteLine("3. Выход Discord для захвата голоса собеседника");
-        switch (SetupCli.Choice("Пункт настроек (0 — назад)", "0", "0", "1", "2", "3"))
+        Console.WriteLine("4. Адрес сервера и токен");
+        switch (SetupCli.Choice("Пункт настроек (0 — назад)", "0", "0", "1", "2", "3", "4"))
         {
             case "1":
                 store.Save(settings.WithSender(ConfigureManual(settings, change: true)));
@@ -95,6 +96,12 @@ internal static class Menu
                 break;
             case "3":
                 store.Save(settings with { Role = "b", B = Device(ReceiverDevice, ProbeMode.Loopback, settings.B) });
+                break;
+            case "4":
+                string server = SettingsStore.ParseServer(SetupCli.Prompt("Адрес сервера (wss://…)",
+                    settings.Server ?? Environment.GetEnvironmentVariable("DLM_SERVER") ?? ReleaseDefaults.Server)).AbsoluteUri;
+                store.SetToken(SetupCli.Secret("Токен доступа"));
+                store.Save(settings with { Server = server });
                 break;
             default:
                 return;

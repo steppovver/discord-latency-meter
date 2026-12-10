@@ -19,7 +19,7 @@ internal static class Program
         ["play"] = "<file.wav> <output-number|ID>",
         ["discord"] = "a|b <number|ID> --consent",
         ["setup"] = "",
-        ["config"] = "[show|token [ssh|clear]|reset]",
+        ["config"] = "[show|token [clear]|reset]",
         ["trust"] = "[list|add|revoke <name>|clear]",
         ["report"] = "latest",
         ["lab-agent"] = "[b <loopback-number|ID>] --consent [--save-audio] [--reports <directory>] [--peer <name>|--one-time]",
@@ -76,7 +76,7 @@ internal static class Program
                 case ["setup"]:
                     return await SetupCli.Setup(SettingsStore.Local(), cancel.Token);
                 case ["config", .. var config]:
-                    return await SetupCli.Config(SettingsStore.Local(), config, cancel.Token);
+                    return SetupCli.Config(SettingsStore.Local(), config);
                 case ["trust", .. var trust]:
                     return SetupCli.Trust(SettingsStore.Local(), trust);
                 case ["report", "latest"]:

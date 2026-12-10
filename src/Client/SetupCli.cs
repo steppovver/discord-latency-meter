@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using DelayMeasure.Protocol;
 using DelayMeasure.WindowsAudio;
@@ -12,7 +11,7 @@ internal static class SetupCli
         var old = store.Load();
         string role = Choice("Role", old.Role ?? "a", "a", "b");
         string server = SettingsStore.ParseServer(Prompt("Server",
-            old.Server ?? Environment.GetEnvironmentVariable("DLM_SERVER") ?? SettingsStore.DefaultServer)).AbsoluteUri;
+            old.Server ?? Environment.GetEnvironmentVariable("DLM_SERVER") ?? ReleaseDefaults.Server)).AbsoluteUri;
         var settings = old with { Role = role, Server = server };
         if (role == "a")
         {
@@ -24,14 +23,14 @@ internal static class SetupCli
             var output = mode == "playback" ? Device("A playback output", ProbeMode.Loopback, previous?.Output) : null;
             int volume = mode == "playback" ? Number("Digital volume percent", previous?.Volume ?? LabPlayback.DefaultVolumePercent,
                 1, LabPlayback.MaximumVolumePercent) : LabPlayback.DefaultVolumePercent;
-            await ConfigureToken(store, role, token);
+            ConfigureToken(store);
             var wave = mode == "playback" ? await SetupAudio.Configure(store, token) : null;
             settings = settings.WithSender(new(microphone, output, mode, volume, rounds, pause, wave));
         }
         else
         {
             settings = settings with { B = Device("B final playback output for loopback", ProbeMode.Loopback, old.B) };
-            await ConfigureToken(store, role, token);
+            ConfigureToken(store);
         }
 
         store.Save(settings);
@@ -41,7 +40,7 @@ internal static class SetupCli
         return 0;
     }
 
-    public static async Task<int> Config(SettingsStore store, string[] arguments, CancellationToken token)
+    public static int Config(SettingsStore store, string[] arguments)
     {
         switch (arguments)
         {
@@ -69,12 +68,6 @@ internal static class SetupCli
                 return 0;
             case ["token"]:
                 store.SetToken(Secret("Server token"));
-                Console.WriteLine("Saved the server token with Windows DPAPI.");
-                return 0;
-            case ["token", "ssh"]:
-                if (store.Load().Role != "a")
-                    throw new ArgumentException("SSH token retrieval is available on A. Run DelayMeter setup.");
-                store.SetToken(await FetchToken(token));
                 Console.WriteLine("Saved the server token with Windows DPAPI.");
                 return 0;
             case ["token", "clear"]:
@@ -121,7 +114,7 @@ internal static class SetupCli
                 Console.WriteLine("Trust revoked here. Stop any running lab process and revoke the peer on the other PC as well.");
                 return 0;
             case ["add"]:
-                var server = SettingsStore.ParseServer(Environment.GetEnvironmentVariable("DLM_SERVER") ?? settings.Server);
+                var server = SettingsStore.ParseServer(Environment.GetEnvironmentVariable("DLM_SERVER") ?? settings.Server ?? ReleaseDefaults.Server);
                 Console.WriteLine($"Enroll for {server.AbsoluteUri}. Exchange enrollment values privately with the other participant.");
                 string alias = Prompt(role == "a" ? "Name for B" : "Name for A");
                 if (alias.Length > 64 || alias.StartsWith('-') || alias.Any(char.IsControl) ||
@@ -178,12 +171,10 @@ internal static class SetupCli
             Console.WriteLine($"{label}: {endpoint.Name} | {endpoint.Id}");
     }
 
-    private static async Task ConfigureToken(SettingsStore store, string role, CancellationToken token)
+    private static void ConfigureToken(SettingsStore store)
     {
         string? environmentToken = Environment.GetEnvironmentVariable("DLM_TOKEN");
         var choices = new List<string> { "enter" };
-        if (role == "a")
-            choices.Add("ssh");
         if (!string.IsNullOrWhiteSpace(environmentToken))
             choices.Add("env");
         if (store.HasToken)
@@ -196,54 +187,15 @@ internal static class SetupCli
                 return;
             try
             {
-                store.SetToken(choice switch
-                {
-                    "ssh" => await FetchToken(token),
-                    "env" => environmentToken!,
-                    _ => Secret("Server token"),
-                });
+                store.SetToken(choice == "env" ? environmentToken! : Secret("Server token"));
                 return;
             }
-            catch (Exception error) when (error is ArgumentException or InvalidOperationException or TimeoutException)
+            catch (ArgumentException error)
             {
                 Console.WriteLine(error.Message);
                 fallback = "enter";
             }
         }
-    }
-
-    private static async Task<string> FetchToken(CancellationToken token)
-    {
-        string ssh = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh.exe");
-        if (!File.Exists(ssh))
-            throw new InvalidOperationException("Windows OpenSSH is unavailable. Install it or choose enter.");
-        var start = new ProcessStartInfo(ssh) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (string argument in new[] { "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=2",
-            "-o", "StrictHostKeyChecking=yes", "root@79.141.174.15", "sed -n 's/^DLM_TOKEN=//p' /opt/delay-meter/.env" })
-            start.ArgumentList.Add(argument);
-        start.Environment.Remove("DLM_TOKEN");
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Windows OpenSSH.");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(25));
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        try { await process.WaitForExitAsync(deadline.Token); }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            throw new TimeoutException("SSH token retrieval timed out. Check connectivity or choose enter.");
-        }
-        finally
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync(CancellationToken.None);
-            await Task.WhenAll(output, error);
-        }
-        string value = (await output).Trim();
-        if (process.ExitCode != 0 || value.Length == 0 || value.Any(c => c < 33 || c > 126))
-            throw new InvalidOperationException("Could not retrieve the token. Check the VPS host key, SSH key access, and connectivity, or choose enter.");
-        return value;
     }
 
     internal static string Prompt(string label, string? fallback = null)

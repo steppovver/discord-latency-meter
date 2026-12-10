@@ -125,6 +125,18 @@ public sealed class LabSettingsTests : IDisposable
     }
 
     [Fact]
+    public void CleanProfileRequiresExplicitServerAndToken()
+    {
+        Assert.Null(ReleaseDefaults.Server);
+        Assert.Null(ReleaseDefaults.Token);
+        var noServer = Assert.Throws<ArgumentException>(() => Store.Connection(environment: _ => null));
+        Assert.Contains("DLM_SERVER", noServer.Message);
+        var noToken = Assert.Throws<ArgumentException>(() =>
+            Store.Connection(environment: name => name == "DLM_SERVER" ? Server : null));
+        Assert.Contains("DLM_TOKEN", noToken.Message);
+    }
+
+    [Fact]
     public void DeviceSelectionRemainsStableWhenEnumerationChangesAndMissingDeviceFails()
     {
         Store.Save(new("b", Server, B: Speaker));
