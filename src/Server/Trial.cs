@@ -35,7 +35,7 @@ internal sealed class Trial : IDisposable
         {
             if (ended || Token.IsCancellationRequested ||
                 (armedAt != 0 && Stopwatch.GetElapsedTime(armedAt) > TimeSpan.FromSeconds(30)))
-                return (new("error", Text: "Проба завершилась или истекло её время."), null);
+                return (new("error", Text: "The trial has ended or timed out."), null);
             switch (request.Kind)
             {
                 case "status":
@@ -77,7 +77,7 @@ internal sealed class Trial : IDisposable
                     result = request.Text;
                     break;
                 default:
-                    return (new("error", Text: "Сообщение запрещено для роли или текущего состояния пробы."), null);
+                    return (new("error", Text: "This message is not allowed for the current role or trial state."), null);
             }
             return (new("ok"), null);
         }
@@ -90,7 +90,7 @@ internal sealed class Trial : IDisposable
             if (ended || Token.IsCancellationRequested || !uploadGranted || stored || audio.Length != Wire.ReferenceBytes)
             {
                 Array.Clear(audio);
-                throw new InvalidDataException("Слот эталона закрыт.");
+                throw new InvalidDataException("The reference clip upload slot is closed.");
             }
             reference = audio;
             stored = true;

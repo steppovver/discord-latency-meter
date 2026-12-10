@@ -26,7 +26,7 @@ public static class Wire
     {
         byte[] bytes = await Read(socket, WebSocketMessageType.Text, MetadataLimit, token);
         return JsonSerializer.Deserialize<Message>(bytes) is { Kind.Length: > 0 } message
-            ? message : throw new InvalidDataException("Пустое сообщение сессии.");
+            ? message : throw new InvalidDataException("Empty session message.");
     }
 
     public static Task WriteMessage(WebSocket socket, Message message, CancellationToken token) =>
@@ -39,7 +39,7 @@ public static class Wire
         if (bytes.Length == ReferenceBytes)
             return bytes;
         Array.Clear(bytes);
-        throw new InvalidDataException("Неверная длина эталона PCM16.");
+        throw new InvalidDataException("Invalid PCM16 reference clip length.");
     }
 
     private static async Task<byte[]> Read(WebSocket socket, WebSocketMessageType type, int limit, CancellationToken token)
@@ -52,10 +52,10 @@ public static class Wire
             {
                 var result = await socket.ReceiveAsync(buffer.AsMemory(length), token);
                 if (result.MessageType == WebSocketMessageType.Close)
-                    throw new EndOfStreamException("Соединение с измерительной сессией закрыто.");
+                    throw new EndOfStreamException("The session connection was closed.");
                 length += result.Count;
                 if (result.MessageType != type || length > limit)
-                    throw new InvalidDataException("Недопустимый тип или размер сообщения сессии.");
+                    throw new InvalidDataException("Invalid session message type or size.");
                 if (result.EndOfMessage)
                     return buffer.AsSpan(0, length).ToArray();
             }

@@ -19,9 +19,9 @@ internal static class RecordingFiles
     public static void CheckNew(string path)
     {
         if (!path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Путь записи должен заканчиваться на .wav.");
+            throw new ArgumentException("The recording path must end in .wav.");
         if (File.Exists(path) || File.Exists(path + ".json"))
-            throw new IOException("Файл записи или метаданных уже существует. Выберите новое имя.");
+            throw new IOException("The recording or metadata file already exists. Choose a new name.");
     }
 
     public static void Save(string path, AudioRecording recording)
@@ -31,8 +31,8 @@ internal static class RecordingFiles
         string hash = Convert.ToHexString(SHA256.HashData(wave));
         using var metadata = new FileStream(path + ".json", FileMode.CreateNew);
         JsonSerializer.Serialize(metadata, new Sidecar(1, hash, recording.Timing), Json);
-        Console.WriteLine($"Сохранено {path} и {path}.json | кадров {recording.Samples.Length} | " +
-            $"исходный канал {recording.Timing.SelectedChannel + 1}/{recording.Timing.SourceChannels}.");
+        Console.WriteLine($"Saved {path} and {path}.json | frames {recording.Samples.Length} | " +
+            $"source channel {recording.Timing.SelectedChannel + 1}/{recording.Timing.SourceChannels}.");
     }
 
     public static void WriteWave(string path, float[] samples, int rate)
@@ -51,11 +51,11 @@ internal static class RecordingFiles
         {
             using var sidecar = File.OpenRead(path + ".json");
             if (sidecar.Length > 8 * 1024 * 1024)
-                throw new IOException("Файл метаданных слишком велик.");
+                throw new IOException("The metadata file is too large.");
             var metadata = JsonSerializer.Deserialize<Sidecar>(sidecar, Json);
             if (metadata is not { Version: 1, Timing.Packets: not null } ||
                 metadata.WaveSha256 != Convert.ToHexString(SHA256.HashData(file)))
-                throw new IOException("Метаданные относятся к другому WAV или имеют неизвестный формат.");
+                throw new IOException("The metadata belongs to a different WAV file or uses an unknown format.");
             timing = metadata.Timing;
             file.Position = 0;
         }
@@ -64,7 +64,7 @@ internal static class RecordingFiles
         if (wave.WaveFormat is not { Encoding: WaveFormatEncoding.Pcm, BitsPerSample: 16, Channels: 1 } ||
             rate is < 8000 or > 384000 || wave.Length > 24L * rate || wave.Length % 2 != 0 ||
             (timing is not null && timing.SampleRate != rate))
-            throw new IOException("Требуется mono PCM16 WAV 8–384 кГц длительностью до 12 секунд.");
+            throw new IOException("Expected a mono PCM16 WAV file at 8-384 kHz, up to 12 seconds long.");
         byte[] bytes = new byte[(int)wave.Length];
         wave.ReadExactly(bytes);
         return (Pcm16.Decode(bytes), rate, timing);

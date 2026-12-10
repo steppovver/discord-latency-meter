@@ -14,9 +14,9 @@ internal static class DiscordTrial
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.AbsolutePath != "/" ||
             uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
             (uri.Scheme != "wss" && !(uri.Scheme == "ws" && uri.IsLoopback)))
-            throw new ArgumentException("Укажите DLM_SERVER в виде wss://домен[:порт] или ws://localhost:порт для проверки.");
+            throw new ArgumentException("Set DLM_SERVER to wss://host[:port] or use ws://localhost:port for local testing.");
         if (string.IsNullOrWhiteSpace(access))
-            throw new ArgumentException("Задайте DLM_TOKEN, совпадающий с токеном сервера.");
+            throw new ArgumentException("Set DLM_TOKEN to the server's access token.");
 
         string endpoint = Program.Endpoint(mode, selector);
         bool sender = mode == ProbeMode.Capture;
@@ -27,7 +27,7 @@ internal static class DiscordTrial
         {
             var invite = Environment.GetEnvironmentVariable("DLM_INVITE");
             if (invite?.Length != 64 || !invite.All(Uri.IsHexDigit))
-                throw new ArgumentException("На B задайте DLM_INVITE приглашением, показанным клиентом A.");
+                throw new ArgumentException("On B, set DLM_INVITE to the invitation shown by client A.");
             socket.Options.SetRequestHeader(Wire.InvitationHeader, invite);
         }
 
@@ -36,11 +36,11 @@ internal static class DiscordTrial
         await socket.ConnectAsync(new Uri(uri, sender ? "/session/a" : "/session/b"), session.Token);
         var welcome = await Wire.ReadMessage(socket, session.Token);
         if (welcome.Kind != "welcome" || welcome.Epoch == Guid.Empty || (sender && welcome.Text?.Length != 64))
-            throw new InvalidDataException("Сервер не подтвердил версию сессии.");
+            throw new InvalidDataException("The server did not confirm the session version.");
         if (sender)
-            Console.WriteLine($"Приглашение для B (передайте лично): {welcome.Text}");
-        Console.WriteLine("Сессия на одну фразу. Участники подтверждают запись теста. A может содержать звук до Broadcast.");
-        Console.WriteLine("Обрабатывается только короткий эталон A. Ctrl+C прерывает пробу.");
+            Console.WriteLine($"Invitation for B (share privately): {welcome.Text}");
+        Console.WriteLine("This session records one test phrase with both participants' consent. A's recording may contain audio before NVIDIA Broadcast processing.");
+        Console.WriteLine("Only the short reference clip from A is sent. Press Ctrl+C to cancel the trial.");
 
         var clientEpoch = new ClientClockEpoch(Guid.NewGuid());
         using var connection = new TrialConnection(socket, new(welcome.Epoch), clientEpoch);
@@ -67,15 +67,15 @@ internal static class DiscordTrial
     private static async Task<int> SendReference(TrialConnection connection, string endpoint, ClientClockEpoch epoch,
         CancellationToken token)
     {
-        Console.WriteLine("Ожидание согласия и готовности B…");
+        Console.WriteLine("Waiting for B to consent and get ready...");
         await connection.AwaitStatus("prepared", token);
-        Console.WriteLine("Когда приватный звонок идёт, нажмите Enter. Дождитесь сообщения «Говорите».");
+        Console.WriteLine("Once the private call is active, press Enter and wait for the 'Speak now' prompt.");
         if (await Task.Run(Console.ReadLine).WaitAsync(token) is null)
-            throw new ArgumentException("Для запуска A нажмите Enter в интерактивной консоли.");
+            throw new ArgumentException("Press Enter in an interactive console to start the trial on A.");
         await connection.Send(new("arm"), token);
         await connection.AwaitStatus("ready", token);
         var audio = await Capture(ProbeMode.Capture, endpoint, 2, epoch, token,
-            () => Console.WriteLine("Говорите: одна короткая фраза, около одной секунды."));
+            () => Console.WriteLine("Speak now: say one short phrase, about one second long."));
         float[]? samples = null;
         SpeechReference? reference = null;
         byte[]? pcm = null;
@@ -93,11 +93,11 @@ internal static class DiscordTrial
             });
             await connection.AwaitStatus("closed", token);
             var (projection, status) = await connection.Project(stamp, token);
-            Console.WriteLine($"Привязка A: {status} | {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} нс.");
+            Console.WriteLine($"A audio timestamp: {status} | {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
             pcm = Pcm16.Encode(reference.Samples);
             await connection.Upload(new("offer", Projection: projection, Center: reference.CenterSample), pcm, token);
             var outcome = await connection.AwaitStatus("result", token);
-            Console.WriteLine($"Результат DSP на B: {outcome.Text}. Оценка и диагностика времени выводятся на B.");
+            Console.WriteLine($"DSP result on B: {outcome.Text}. See B for the latency estimate and timing diagnostics.");
             return outcome.Text == "Matched" ? 0 : 4;
         }
         finally
@@ -116,7 +116,7 @@ internal static class DiscordTrial
         CancellationToken token)
     {
         await connection.Send(new("prepare"), token);
-        Console.WriteLine("B готов. Ожидание начала пробы от A…");
+        Console.WriteLine("B is ready. Waiting for A to start the trial...");
         await connection.AwaitStatus("armed", token);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var capture = Capture(ProbeMode.Loopback, endpoint, 9, epoch, token, () => started.TrySetResult());
@@ -141,7 +141,7 @@ internal static class DiscordTrial
                 await PrintDelay(connection, metadata, audio, match, token);
             }
             else
-                Console.WriteLine("Односторонняя задержка A → B неизвестна. Совпадение отклонено.");
+                Console.WriteLine("One-way latency A to B is unknown. The match was rejected.");
 
             await connection.Send(new("result", Text: match.Found ? "Matched" : "Rejected"), token);
             // Give A time to receive the outcome before disconnect cancels the shared session.
@@ -176,25 +176,25 @@ internal static class DiscordTrial
     {
         if (!audio.Timing.TryLocate(match.ReceiverStartSample, SpeechMatcher.ReferenceSamples, audio.Samples.Length, out var stamp))
         {
-            Console.WriteLine("Односторонняя задержка A → B неизвестна. Окно B без непрерывных опор WASAPI.");
+            Console.WriteLine("One-way latency A to B is unknown. B's window has no continuous WASAPI timestamps.");
             return;
         }
-        Console.WriteLine($"Привязка B: {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} нс.");
+        Console.WriteLine($"B audio timestamp: {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
         var (projection, status) = await connection.Project(stamp, token);
         if (metadata.Projection is not { } a || projection is not { } b)
         {
-            Console.WriteLine($"Односторонняя задержка A → B неизвестна. Карта A: {metadata.Text ?? "Ready"}, B: {status}.");
+            Console.WriteLine($"One-way latency A to B is unknown. Clock map status: A {metadata.Text ?? "Ready"}, B {status}.");
             return;
         }
         var measured = ClockDelay.TryMeasure(a, b, out var delay);
         if (measured != ClockProjectionStatus.Success)
         {
-            Console.WriteLine($"Односторонняя задержка A → B неизвестна. Сведение часов: {measured}.");
+            Console.WriteLine($"One-way latency A to B is unknown. Clock alignment status: {measured}.");
             return;
         }
         if (delay.LowerNanoseconds <= 0 || delay.UpperNanoseconds > 3_000_000_000)
         {
-            Console.WriteLine("Односторонняя задержка A → B неизвестна. Сетевой интервал выходит за допустимые 0–3000 мс.");
+            Console.WriteLine("One-way latency A to B is unknown. The clock interval is outside the allowed 0-3000 ms range.");
             return;
         }
 
@@ -202,9 +202,9 @@ internal static class DiscordTrial
         double point = Math.Round((double)delay.EstimateNanoseconds / (5 * nsPerMs)) * 5;
         double lower = Math.Floor((double)delay.LowerNanoseconds / nsPerMs);
         double upper = Math.Ceiling((double)delay.UpperNanoseconds / nsPerMs);
-        Console.WriteLine($"Экспериментальная оценка A → B (метка микрофона → метка loopback): около {point:F0} мс.");
-        Console.WriteLine($"Условные границы для выбранных кадров, только модель часов: [{lower:F0}; {upper:F0}] мс.");
-        Console.WriteLine("Полная неопределённость неизвестна: DSP и смещения аудиометок требуют полевой проверки.");
+        Console.WriteLine($"Experimental latency estimate A to B (microphone timestamp to Loopback timestamp): about {point:F0} ms.");
+        Console.WriteLine($"Conditional bounds for the selected frames, clock model only: [{lower:F0}; {upper:F0}] ms.");
+        Console.WriteLine("Total uncertainty is unknown. DSP and audio timestamp offsets need field validation.");
     }
 
     private static Task<AudioRecording> Capture(ProbeMode mode, string endpoint, int seconds, ClientClockEpoch epoch,

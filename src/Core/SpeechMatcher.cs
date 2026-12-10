@@ -30,7 +30,7 @@ public static class SpeechMatcher
     public static float[] Resample(float[] samples, int nativeRate)
     {
         if (nativeRate is < 8000 or > 384000 || samples.Length > nativeRate * 12)
-            throw new ArgumentException("Expected 8–384 kHz PCM and at most 12 seconds.");
+            throw new ArgumentException("Expected 8-384 kHz PCM up to 12 seconds long.");
         if (samples.Any(sample => !float.IsFinite(sample)))
             throw new ArgumentException("PCM contains non-finite samples.");
         if (nativeRate == SampleRate)
@@ -90,7 +90,7 @@ public static class SpeechMatcher
             }
         }
         if (best < 0)
-            throw new InvalidDataException("Нет окна A длиной 1,5 с с непрерывными опорами WASAPI.");
+            throw new InvalidDataException("No 1.5-second window on A has continuous WASAPI timestamps.");
         return new(samples.AsSpan(best * Hop, ReferenceSamples).ToArray(), best * Hop);
     }
 

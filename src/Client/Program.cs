@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using DelayMeasure.Core;
 using DelayMeasure.WindowsAudio;
@@ -8,8 +9,19 @@ namespace DelayMeasure.Client;
 
 internal static class Program
 {
+    private static readonly Dictionary<string, string> CommandArguments = new(StringComparer.Ordinal)
+    {
+        ["list"] = "[mic|loopback]",
+        ["record"] = "mic|loopback <number|ID> <new.wav> <seconds 2..11> --consent",
+        ["match"] = "<microphone-A.wav> <loopback-B.wav>",
+        ["self-test"] = "[synthetic-WAV-directory]",
+        ["play"] = "<file.wav> <output-number|ID>",
+        ["discord"] = "a|b <number|ID> --consent",
+    };
+
     private static async Task<int> Main(string[] args)
     {
+        CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += handler;
@@ -19,6 +31,10 @@ internal static class Program
             {
                 case [] or ["help"] or ["--help"]:
                     return Usage(0);
+                case ["help", var topic] when CommandArguments.ContainsKey(topic):
+                    return Usage(0, topic);
+                case [var command, "--help"] when CommandArguments.ContainsKey(command):
+                    return Usage(0, command);
                 case ["list", ..] when args.Length <= 2:
                     if (args.Length == 1 || args[1] == "mic")
                         List(ProbeMode.Capture);
@@ -27,11 +43,11 @@ internal static class Program
                     return args.Length == 1 || args[1] is "mic" or "loopback" ? 0 : Usage(2);
                 case ["record", var role, var device, var path, var seconds, "--consent"]:
                     if (!int.TryParse(seconds, out int duration) || duration is < 2 or > 11)
-                        throw new ArgumentException("Укажите длительность от 2 до 11 секунд.");
+                        throw new ArgumentException("Specify a duration from 2 to 11 seconds.");
                     RecordingFiles.CheckNew(path);
                     var recording = WasapiProbe.Record(ParseMode(role), Endpoint(ParseMode(role), device),
                         TimeSpan.FromSeconds(duration), new(Guid.NewGuid()), Console.Out, cancel.Token,
-                        () => Console.WriteLine("Захват начался. Произнесите фразу или запустите воспроизведение."));
+                        () => Console.WriteLine("Capture started. Say the test phrase or start playback."));
                     RecordingFiles.Save(path, recording);
                     return 0;
                 case ["match", var source, var receiver]:
@@ -49,17 +65,17 @@ internal static class Program
         }
         catch (OperationCanceledException)
         {
-            Console.Error.WriteLine(cancel.IsCancellationRequested ? "Операция отменена." : "Истекло время операции.");
+            Console.Error.WriteLine(cancel.IsCancellationRequested ? "Operation canceled." : "Operation timed out.");
             return 3;
         }
         catch (COMException error)
         {
-            Console.Error.WriteLine($"WASAPI 0x{error.HResult:X8}. {error.Message} Проверьте устройство и разрешения Windows.");
+            Console.Error.WriteLine($"WASAPI error 0x{error.HResult:X8}. Check the audio device and Windows permissions.");
             return 1;
         }
         catch (System.Net.WebSockets.WebSocketException error)
         {
-            Console.Error.WriteLine($"Соединение с сессией прервано. Проверьте адрес, TLS, токен и подключение второго клиента. {error.Message}");
+            Console.Error.WriteLine($"Session connection failed. Check the server address, TLS, access token, and the other client's connection. {error.Message}");
             return 1;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or InvalidOperationException or
@@ -79,7 +95,7 @@ internal static class Program
         var (source, sourceRate, sourceTiming) = RecordingFiles.Read(sourcePath);
         var (receiver, receiverRate, receiverTiming) = RecordingFiles.Read(receiverPath);
         if (sourceTiming?.Kind == ProbeKind.Loopback || receiverTiming?.Kind == ProbeKind.Microphone)
-            throw new ArgumentException("Порядок аргументов match: запись микрофона A, затем loopback B.");
+            throw new ArgumentException("For match, specify microphone recording A first and Loopback recording B second.");
         var reference = SpeechMatcher.SelectReference(SpeechMatcher.Resample(source, sourceRate));
         var match = SpeechMatcher.Match(reference.Samples, SpeechMatcher.Resample(receiver, receiverRate));
         PrintMatch(match);
@@ -88,7 +104,7 @@ internal static class Program
         PrintPositions(reference.CenterSample, match.ReceiverStartSample + reference.Samples.Length / 2);
         PrintTiming("A", sourceTiming, reference.StartSample, source.Length);
         PrintTiming("B", receiverTiming, match.ReceiverStartSample, receiver.Length);
-        Console.WriteLine("Односторонняя задержка A → B неизвестна. Начала файлов независимы, общей карты часов нет.");
+        Console.WriteLine("One-way latency A to B is unknown. The recordings have independent start times and no shared clock map.");
         return 0;
     }
 
@@ -96,15 +112,15 @@ internal static class Program
     {
         if (timing is null)
         {
-            Console.WriteLine($"{role}: метаданные WASAPI отсутствуют.");
+            Console.WriteLine($"{role}: WASAPI metadata is missing.");
             return;
         }
         if (!timing.TryLocate(start, SpeechMatcher.ReferenceSamples, count, out var stamp))
         {
-            Console.WriteLine($"{role}: окно без валидных непрерывных опор WASAPI.");
+            Console.WriteLine($"{role}: The window has no continuous, valid WASAPI timestamps.");
             return;
         }
-        Console.WriteLine($"{role}: {timing.EndpointName} | QPC {stamp.Nanoseconds} нс | эпоха {stamp.Epoch.Id}");
+        Console.WriteLine($"{role}: {timing.EndpointName} | QPC {stamp.Nanoseconds} ns | epoch {stamp.Epoch.Id}");
     }
 
     private static int SelfTest(string? directory)
@@ -118,8 +134,8 @@ internal static class Program
                 SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate));
             double lag = (match.ReceiverStartSample - reference.StartSample) / 16d;
             bool ok = match.Found && Math.Abs(lag - SyntheticSpeech.ShiftMs) <= 5;
-            Console.WriteLine($"Синтетика, искажения={(distorted ? "да" : "нет")}: истина {SyntheticSpeech.ShiftMs} мс, " +
-                $"получено {(match.Found ? $"{lag:F0} мс" : "нет совпадения")}, {(ok ? "PASS" : "FAIL")}.");
+            Console.WriteLine($"Synthetic test, distortion={(distorted ? "yes" : "no")}: expected {SyntheticSpeech.ShiftMs} ms, " +
+                $"observed {(match.Found ? $"{lag:F0} ms" : "no match")}, {(ok ? "PASS" : "FAIL")}.");
             PrintMatch(match);
             passed &= ok;
             if (directory is not null && distorted)
@@ -134,22 +150,22 @@ internal static class Program
             SpeechMatcher.SelectReference(SpeechMatcher.Resample(clean, SyntheticSpeech.SourceRate)).Samples,
             SpeechMatcher.Resample(duplicate, SyntheticSpeech.ReceiverRate));
         bool rejected = duplicateMatch.Status == "Ambiguous";
-        Console.WriteLine($"Синтетика, повторный фрагмент: {duplicateMatch.Status}, {(rejected ? "PASS" : "FAIL")}.");
+        Console.WriteLine($"Synthetic test, repeated clip: {duplicateMatch.Status}, {(rejected ? "PASS" : "FAIL")}.");
         return passed && rejected ? 0 : 4;
     }
 
     internal static void PrintMatch(SpeechMatch match) =>
-        Console.WriteLine($"DSP log-band ZNCC v0: {match.Status} | сходство {match.Score:F2} | отрыв {match.Margin:F2}" +
-            (match.Found ? $" | наблюдаемая ширина/разброс до {match.ObservedSpreadMs:F1} мс" : ""));
+        Console.WriteLine($"DSP log-band ZNCC v0: {match.Status} | score {match.Score:F2} | margin {match.Margin:F2}" +
+            (match.Found ? $" | observed width/spread up to {match.ObservedSpreadMs:F1} ms" : ""));
 
     internal static void PrintPositions(int source, int receiver) =>
-        Console.WriteLine($"Центры совпадения от начала записей: A {source / 16d:F1} мс, B {receiver / 16d:F1} мс.");
+        Console.WriteLine($"Match centers from the start of each recording: A {source / 16d:F1} ms, B {receiver / 16d:F1} ms.");
 
     internal static ProbeMode ParseMode(string role) => role switch
     {
         "mic" or "a" => ProbeMode.Capture,
         "loopback" or "b" => ProbeMode.Loopback,
-        _ => throw new ArgumentException("Укажите mic/loopback для записи или a/b для Discord.")
+        _ => throw new ArgumentException("Specify mic or loopback for record, or a or b for discord.")
     };
 
     internal static string Endpoint(ProbeMode mode, string selector)
@@ -159,29 +175,29 @@ internal static class Program
             return endpoints[index - 1].Id;
         if (endpoints.Any(device => device.Id == selector))
             return selector;
-        throw new ArgumentException("Устройство не найдено. Проверьте список командой list.");
+        throw new ArgumentException("Audio device not found. Run list to see active devices.");
     }
 
     private static void List(ProbeMode mode)
     {
         var endpoints = WasapiProbe.List(mode);
-        Console.WriteLine(mode == ProbeMode.Capture ? "Микрофоны (mic)" : "Конечные выходы (loopback)");
+        Console.WriteLine(mode == ProbeMode.Capture ? "Microphones (mic)" : "Playback devices (Loopback)");
         for (int i = 0; i < endpoints.Count; i++)
             Console.WriteLine($"  {i + 1}. {endpoints[i].Name} | {endpoints[i].Id}");
         if (endpoints.Count == 0)
-            Console.WriteLine("  Активных устройств нет.");
+            Console.WriteLine("  No active devices.");
     }
 
-    private static int Usage(int code)
+    private static int Usage(int code, string? command = null)
     {
-        Console.WriteLine("""
-            DelayMeter list [mic|loopback]
-            DelayMeter record mic|loopback <номер|ID> <новый.wav> <секунды 2..11> --consent
-            DelayMeter match <микрофон-A.wav> <loopback-B.wav>
-            DelayMeter self-test [каталог-синтетических-WAV]
-            DelayMeter play <файл.wav> <номер|ID выхода>
-            DelayMeter discord a|b <номер|ID> --consent
-            """);
+        if (command is null)
+        {
+            foreach (var (name, arguments) in CommandArguments)
+                Console.WriteLine($"DelayMeter {name} {arguments}");
+            Console.WriteLine("DelayMeter help [command]");
+        }
+        else
+            Console.WriteLine($"DelayMeter {command} {CommandArguments[command]}");
         return code;
     }
 

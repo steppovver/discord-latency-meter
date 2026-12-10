@@ -25,14 +25,14 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
                 var reply = await Exchange(new("sync", Seq: seq, T1: t1.Nanoseconds), token);
                 var t4 = MonotonicClock.ReadClient(clientEpoch);
                 if (reply.Kind != "sync" || reply.Epoch != serverEpoch.Id || reply.T1 != t1.Nanoseconds || reply.Seq != seq)
-                    throw new InvalidDataException("Сервер вернул неподходящий ответ синхронизации.");
+                    throw new InvalidDataException("The server returned an invalid clock synchronization reply.");
                 lock (clockGate)
                 {
                     var status = clock.Add(new(seq, t1, new(serverEpoch, reply.T2), new(serverEpoch, reply.T3), t4));
                     if (status != SyncSampleStatus.Accepted && syncFailure is null)
                     {
                         syncFailure = status;
-                        Console.WriteLine($"Синхронизация отклонена Core: {status}. Сессия доступна для DSP.");
+                        Console.WriteLine($"Core rejected the clock synchronization sample: {status}. DSP matching remains available.");
                     }
                 }
             }
@@ -55,13 +55,13 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
                     return;
                 if (status == ClockSyncStatus.Ready)
                 {
-                    Console.WriteLine($"Часы Core: {status}, медиана RTT {map!.Statistics.MedianRttNanoseconds / 1_000_000:F1} мс.");
+                    Console.WriteLine($"Core clock status: {status}, median RTT {map!.Statistics.MedianRttNanoseconds / 1_000_000:F1} ms.");
                     return;
                 }
             }
             await Task.Delay(500, token);
         }
-        Console.WriteLine("Часы Core ещё прогреваются. Сессия доступна для DSP.");
+        Console.WriteLine("Core clock synchronization is still warming up. DSP matching remains available.");
     }
 
     public async Task<(ServerTimeProjection? Projection, string Status)> Project(LocalTimestamp stamp, CancellationToken token)
@@ -105,10 +105,10 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
         try
         {
             if ((await Exchange(offer, token)).Kind != "upload")
-                throw new InvalidDataException("Сервер не разрешил передачу эталона.");
+                throw new InvalidDataException("The server did not authorize the reference clip upload.");
             await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Binary, true, token);
             if ((await Wire.ReadMessage(socket, token)).Kind != "stored")
-                throw new InvalidDataException("Сервер не подтвердил получение эталона.");
+                throw new InvalidDataException("The server did not acknowledge the reference clip upload.");
         }
         finally { io.Release(); }
     }
@@ -124,7 +124,7 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
                 if (reply.Kind == "reference" && reply.Epoch == serverEpoch.Id)
                     return (reply, await Wire.ReadReference(socket, token));
                 if (reply.Kind != "waiting")
-                    throw new InvalidDataException("Сервер вернул неподходящий эталон.");
+                    throw new InvalidDataException("The server returned an invalid reference clip.");
             }
             finally { io.Release(); }
             await Task.Delay(250, token);
@@ -147,7 +147,7 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
         await Wire.WriteMessage(socket, request, token);
         var reply = await Wire.ReadMessage(socket, token);
         if (reply.Kind == "error")
-            throw new InvalidDataException(reply.Text ?? "Сервер отклонил запрос.");
+            throw new InvalidDataException(reply.Text ?? "The server rejected the request.");
         return reply;
     }
 
