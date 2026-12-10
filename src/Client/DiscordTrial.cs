@@ -93,7 +93,10 @@ internal static class DiscordTrial
             });
             await connection.AwaitStatus("closed", token);
             var (projection, status) = await connection.Project(stamp, token);
-            Console.WriteLine($"A audio timestamp: {status} | {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
+            Console.WriteLine($"A audio timestamp: {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
+            Console.WriteLine($"A marker clock map: {status}.");
+            if (projection is { } projected)
+                PrintClockUncertainty("A", projected);
             pcm = Pcm16.Encode(reference.Samples);
             await connection.Upload(new("offer", Projection: projection, Center: reference.CenterSample), pcm, token);
             var outcome = await connection.AwaitStatus("result", token);
@@ -174,6 +177,8 @@ internal static class DiscordTrial
     private static async Task PrintDelay(TrialConnection connection, Message metadata, AudioRecording audio,
         SpeechMatch match, CancellationToken token)
     {
+        if (metadata.Projection is { } sender)
+            PrintClockUncertainty("A", sender);
         if (!audio.Timing.TryLocate(match.ReceiverStartSample, SpeechMatcher.ReferenceSamples, audio.Samples.Length, out var stamp))
         {
             Console.WriteLine("One-way latency A to B is unknown. B's window has no continuous WASAPI timestamps.");
@@ -181,20 +186,28 @@ internal static class DiscordTrial
         }
         Console.WriteLine($"B audio timestamp: {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
         var (projection, status) = await connection.Project(stamp, token);
+        Console.WriteLine($"B marker clock map: {status}.");
+        if (projection is { } receiver)
+            PrintClockUncertainty("B", receiver);
         if (metadata.Projection is not { } a || projection is not { } b)
         {
-            Console.WriteLine($"One-way latency A to B is unknown. Clock map status: A {metadata.Text ?? "Ready"}, B {status}.");
+            string senderStatus = metadata.Projection.HasValue ? "Success" : "SenderClockUnavailable (see A's marker clock map)";
+            string receiverStatus = projection.HasValue ? "Success" : "ReceiverClockUnavailable (see B's marker clock map)";
+            Console.WriteLine($"One-way latency A to B is unknown. Clock projection status: A {senderStatus}, B {receiverStatus}.");
             return;
         }
-        var measured = ClockDelay.TryMeasure(a, b, out var delay);
+        var measured = ClockDelay.TryMeasure(a, b, out var delay, out var diagnostics);
+        if (diagnostics.CombinedWidthNanoseconds is { } width)
+            Console.WriteLine($"Combined clock interval width: {(decimal)width / 1_000_000:F6} ms " +
+                $"(limit {ClockDelay.MaximumCombinedWidthNanoseconds / 1_000_000} ms).");
         if (measured != ClockProjectionStatus.Success)
         {
-            Console.WriteLine($"One-way latency A to B is unknown. Clock alignment status: {measured}.");
+            Console.WriteLine($"One-way latency A to B is unknown. Clock alignment status: {measured} ({diagnostics.Rejection}).");
             return;
         }
         if (delay.LowerNanoseconds <= 0 || delay.UpperNanoseconds > 3_000_000_000)
         {
-            Console.WriteLine("One-way latency A to B is unknown. The clock interval is outside the allowed 0-3000 ms range.");
+            Console.WriteLine("One-way latency A to B is unknown. The clock interval must be entirely within (0, 3000] ms.");
             return;
         }
 
@@ -205,6 +218,14 @@ internal static class DiscordTrial
         Console.WriteLine($"Experimental latency estimate A to B (microphone timestamp to Loopback timestamp): about {point:F0} ms.");
         Console.WriteLine($"Conditional bounds for the selected frames, clock model only: [{lower:F0}; {upper:F0}] ms.");
         Console.WriteLine("Total uncertainty is unknown. DSP and audio timestamp offsets need field validation.");
+    }
+
+    private static void PrintClockUncertainty(string role, ServerTimeProjection projection)
+    {
+        decimal below = ((decimal)projection.Estimate.Nanoseconds - projection.Lower.Nanoseconds) / 1_000_000;
+        decimal above = ((decimal)projection.Upper.Nanoseconds - projection.Estimate.Nanoseconds) / 1_000_000;
+        Console.WriteLine($"{role} marker clock uncertainty: -{below:F6}/+{above:F6} ms from the estimate, " +
+            $"full width {below + above:F6} ms | server epoch={projection.Estimate.Epoch.Id}.");
     }
 
     private static Task<AudioRecording> Capture(ProbeMode mode, string endpoint, int seconds, ClientClockEpoch epoch,

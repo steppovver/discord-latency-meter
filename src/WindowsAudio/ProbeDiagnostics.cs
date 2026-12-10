@@ -57,9 +57,9 @@ internal sealed class ProbeDiagnostics(AudioStreamEpoch streamEpoch, ClientClock
         if (continuity == AudioContinuity.TimestampError)
             return;
 
-        last = new PacketAnchor(frame, count, q100, flags);
-        first ??= last;
         var readTime = TimeUnits.ToLocalTimestamp(new QpcTimestamp(clockEpoch, readQpc), Stopwatch.Frequency);
+        last = new PacketAnchor(frame, count, q100, flags, readQpc, readTime.Nanoseconds);
+        first ??= last;
         double ageMs = TimeUnits.ElapsedNanoseconds(readTime, TimeUnits.ToLocalTimestamp(qpc)) / 1_000_000d;
         if (ageMs < 0)
             negativeAges++;
@@ -115,7 +115,8 @@ internal sealed class ProbeDiagnostics(AudioStreamEpoch streamEpoch, ClientClock
         if (ValidPackets > 0)
         {
             output.WriteLine($"Read age min/max={minAgeMs:F3}/{maxAgeMs:F3} ms | negative={negativeAges}");
-            WritePercentiles(output, "Read age, diagnostic only", "ms", agesMs, ValidPackets, maxAgeMs);
+            WritePercentiles(output, "Read age (read QPC after GetBuffer minus first frame QPC, diagnostic only)",
+                "ms", agesMs, ValidPackets, maxAgeMs);
         }
         if (delay is { } check)
         {
@@ -130,7 +131,8 @@ internal sealed class ProbeDiagnostics(AudioStreamEpoch streamEpoch, ClientClock
     private int Count(AudioContinuity state) => continuityCounts[(int)state];
 
     private static void WriteAnchor(TextWriter output, string label, PacketAnchor anchor) =>
-        output.WriteLine($"{label}: firstFrame={anchor.Frame}, frames={anchor.Count}, qpc100ns={anchor.Q100}, flags={anchor.Flags}");
+        output.WriteLine($"{label}: firstFrame={anchor.Frame}, frames={anchor.Count}, qpc100ns={anchor.Q100}, " +
+            $"readQpcTicks={anchor.ReadQpcTicks}, readQpcNs={anchor.ReadQpcNanoseconds}, flags={anchor.Flags}");
 
     private static void WritePercentiles(TextWriter output, string label, string unit, double[] samples, int total, double maximum)
     {
@@ -141,5 +143,6 @@ internal sealed class ProbeDiagnostics(AudioStreamEpoch streamEpoch, ClientClock
         output.WriteLine($"{label}: p50={median:F3}, p95={p95:F3}, max={maximum:F3} {unit} (percentile samples {count}/{total})");
     }
 
-    private readonly record struct PacketAnchor(ulong Frame, uint Count, ulong Q100, AudioPacketFlags Flags);
+    private readonly record struct PacketAnchor(ulong Frame, uint Count, ulong Q100, AudioPacketFlags Flags,
+        long ReadQpcTicks, long ReadQpcNanoseconds);
 }

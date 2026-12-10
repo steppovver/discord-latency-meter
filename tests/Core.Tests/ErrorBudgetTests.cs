@@ -1,5 +1,6 @@
 using Xunit;
 using static DelayMeasure.Core.Tests.ClockSyncTests;
+using static DelayMeasure.Core.Tests.SyncReviewReproductionTests;
 
 namespace DelayMeasure.Core.Tests;
 
@@ -70,6 +71,96 @@ public sealed class ErrorBudgetTests
         Assert.Equal(ClockProjectionStatus.ClockUncertain,
             ClockDelay.TryMeasure(aMap, a.At(20_000_000_000), bMap, b.At(20_150_000_000), out var rejected));
         Assert.Equal(default, rejected);
+    }
+
+    [Theory]
+    [InlineData(false, ClockProjectionStatus.ClockUncertain, ClockDelayRejection.CombinedWidthExceeded)]
+    [InlineData(true, ClockProjectionStatus.Success, ClockDelayRejection.None)]
+    public void SameMedianRttAndTwoReadyMapsCanGiveDifferentAlignmentResults(bool tighterExchanges,
+        ClockProjectionStatus expected, ClockDelayRejection rejection)
+    {
+        var a = new ExchangeHistory();
+        var b = new ExchangeHistory(a.Server);
+        const long aOrigin = 60_000_000_000_000, bOrigin = 3_000_000_000_000;
+        const long serverOrigin = 950_000_000_000, truth = 150_000_000;
+        for (int i = 0; i <= 30; i++)
+        {
+            long t = i * 1_000_000_000L;
+            bool tight = tighterExchanges && i == 19;
+            a.Accept(aOrigin + t, serverOrigin + t + (tight ? 3_000_000 : 20_000_000),
+                serverOrigin + t + (tight ? 3_000_000 : 20_000_000), aOrigin + t + (tight ? 8_000_000 : 52_400_000));
+            b.Accept(bOrigin + t, serverOrigin + t + (tight ? 4_000_000 : 45_000_000),
+                serverOrigin + t + (tight ? 4_000_000 : 45_000_000), bOrigin + t + (tight ? 9_000_000 : 66_800_000));
+        }
+
+        var aMap = a.Ready();
+        var bMap = b.Ready();
+        Assert.Equal(52_400_000m, aMap.Statistics.MedianRttNanoseconds);
+        Assert.Equal(66_800_000m, bMap.Statistics.MedianRttNanoseconds);
+        const long marker = 20_000_000_000;
+        Assert.Equal(ClockProjectionStatus.Success, aMap.TryProject(new(a.Client, aOrigin + marker), out var pA));
+        Assert.Equal(ClockProjectionStatus.Success, bMap.TryProject(new(b.Client, bOrigin + marker + truth), out var pB));
+        Assert.InRange(serverOrigin + marker, pA.Lower.Nanoseconds, pA.Upper.Nanoseconds);
+        Assert.InRange(serverOrigin + marker + truth, pB.Lower.Nanoseconds, pB.Upper.Nanoseconds);
+
+        Assert.Equal(expected, ClockDelay.TryMeasure(pA, pB, out var delay, out var diagnostics));
+        Assert.Equal(rejection, diagnostics.Rejection);
+        Int128 widthA = (Int128)pA.Upper.Nanoseconds - pA.Lower.Nanoseconds;
+        Int128 widthB = (Int128)pB.Upper.Nanoseconds - pB.Lower.Nanoseconds;
+        Assert.Equal(widthA + widthB, diagnostics.CombinedWidthNanoseconds);
+        if (tighterExchanges)
+            Assert.InRange((Int128)truth, delay.LowerNanoseconds, delay.UpperNanoseconds);
+        else
+        {
+            Assert.InRange(widthA, 52_400_000, 52_900_000);
+            Assert.InRange(widthB, 66_800_000, 67_300_000);
+            Assert.Equal(default, delay);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, ClockProjectionStatus.Success, ClockDelayRejection.None)]
+    [InlineData(1, ClockProjectionStatus.ClockUncertain, ClockDelayRejection.CombinedWidthExceeded)]
+    public void AlignmentAcceptsExactlyTheWidthLimit(long extraNs, ClockProjectionStatus status, ClockDelayRejection reason)
+    {
+        var epoch = new ServerClockEpoch(Guid.NewGuid());
+        // The server intervals are disjoint, which is ordinary for a positive delay.
+        ServerTimeProjection a = new(new(epoch, 100_000_000), new(epoch, 80_000_000), new(epoch, 120_000_000));
+        ServerTimeProjection b = new(new(epoch, 250_000_000), new(epoch, 220_000_000), new(epoch, 280_000_000 + extraNs));
+        Assert.Equal(status, ClockDelay.TryMeasure(a, b, out _, out var diagnostics));
+        Assert.Equal(new ClockDelayDiagnostics(reason, 100_000_000 + extraNs), diagnostics);
+    }
+
+    [Fact]
+    public void MalformedBoundsAndMixedServerEpochsHaveDistinctDiagnostics()
+    {
+        var epoch = new ServerClockEpoch(Guid.NewGuid());
+        var stamp = new ServerTimestamp(epoch, 100);
+        var other = new ServerTimestamp(new(Guid.NewGuid()), 100);
+        ServerTimeProjection a = new(stamp, stamp, stamp);
+        Assert.Equal(ClockProjectionStatus.ClockUncertain,
+            ClockDelay.TryMeasure(a, a with { Lower = new(epoch, 101) }, out _, out var invalid));
+        Assert.Equal(new ClockDelayDiagnostics(ClockDelayRejection.InvalidProjectionBounds, null), invalid);
+        Assert.Equal(ClockProjectionStatus.EpochMismatch,
+            ClockDelay.TryMeasure(a, new(other, other, other), out _, out var mixed));
+        Assert.Equal(new ClockDelayDiagnostics(ClockDelayRejection.ServerEpochMismatch, null), mixed);
+    }
+
+    [Fact]
+    public void ReadyMapDistinguishesMissingBracketsFromDistantAnchors()
+    {
+        var client = new ExchangeHistory();
+        client.AcceptMs(0, 1000, 1000, 15000);
+        for (int t = 17000; t <= 28000; t += 1000)
+            client.AcceptMs(t, t, t, t);
+        var map = client.Ready();
+        Assert.Equal(ClockProjectionStatus.Unbracketed, map.TryProject(new(client.Client, 7_000_000_000), out _, out var early));
+        Assert.Equal(new ClockAnchorSupport(-500_000_000, 21_000_000_000, 500_000_000), early);
+        Assert.Equal(ClockProjectionStatus.ClockUncertain, map.TryProject(new(client.Client, 12_000_000_000), out _, out var gap));
+        Assert.Equal(new ClockAnchorSupport(4_500_000_000, 16_000_000_000, 4_500_000_000), gap);
+        Assert.Equal(ClockProjectionStatus.EpochMismatch,
+            map.TryProject(new(new(Guid.NewGuid()), 12_000_000_000), out _, out var foreign));
+        Assert.Null(foreign);
     }
 
     [Fact]

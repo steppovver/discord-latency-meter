@@ -15,9 +15,19 @@ public readonly record struct ServerTimeProjection(ServerTimestamp Estimate, Ser
 /// <summary>A point and conditional bounds in one client epoch. All stamps are nanoseconds.</summary>
 public readonly record struct LocalTimeProjection(LocalTimestamp Estimate, LocalTimestamp Lower, LocalTimestamp Upper);
 
+public enum ClockDelayRejection
+{
+    None, ServerEpochMismatch, InvalidProjectionBounds, CombinedWidthExceeded,
+}
+
+/// <summary>Width in server nanoseconds, available once both projections have valid bounds in one epoch.</summary>
+public readonly record struct ClockDelayDiagnostics(ClockDelayRejection Rejection, Int128? CombinedWidthNanoseconds);
+
 /// <summary>Receiver minus sender, in server nanoseconds. Bounds include both network clock mappings.</summary>
 public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 LowerNanoseconds, Int128 UpperNanoseconds)
 {
+    public const long MaximumCombinedWidthNanoseconds = 100_000_000;
+
     public static ClockProjectionStatus TryMeasure(ClockMap senderMap, LocalTimestamp sender,
         ClockMap receiverMap, LocalTimestamp receiver, out ClockDelay delay)
     {
@@ -35,20 +45,34 @@ public readonly record struct ClockDelay(Int128 EstimateNanoseconds, Int128 Lowe
 
     /// <summary>Combines independent, already-bracketed projections of the same marker.</summary>
     public static ClockProjectionStatus TryMeasure(ServerTimeProjection sender, ServerTimeProjection receiver,
-        out ClockDelay delay)
+        out ClockDelay delay) => TryMeasure(sender, receiver, out delay, out _);
+
+    public static ClockProjectionStatus TryMeasure(ServerTimeProjection sender, ServerTimeProjection receiver,
+        out ClockDelay delay, out ClockDelayDiagnostics diagnostics)
     {
         delay = default;
         var epoch = sender.Estimate.Epoch;
         if (epoch.Id == Guid.Empty || sender.Lower.Epoch != epoch || sender.Upper.Epoch != epoch ||
             receiver.Estimate.Epoch != epoch || receiver.Lower.Epoch != epoch || receiver.Upper.Epoch != epoch)
+        {
+            diagnostics = new(ClockDelayRejection.ServerEpochMismatch, null);
             return ClockProjectionStatus.EpochMismatch;
+        }
         if (sender.Lower.Nanoseconds > sender.Estimate.Nanoseconds || sender.Estimate.Nanoseconds > sender.Upper.Nanoseconds ||
             receiver.Lower.Nanoseconds > receiver.Estimate.Nanoseconds || receiver.Estimate.Nanoseconds > receiver.Upper.Nanoseconds)
+        {
+            diagnostics = new(ClockDelayRejection.InvalidProjectionBounds, null);
             return ClockProjectionStatus.ClockUncertain;
+        }
         Int128 lower = (Int128)receiver.Lower.Nanoseconds - sender.Upper.Nanoseconds;
         Int128 upper = (Int128)receiver.Upper.Nanoseconds - sender.Lower.Nanoseconds;
-        if (upper - lower > 100_000_000)
+        Int128 width = upper - lower;
+        if (width > MaximumCombinedWidthNanoseconds)
+        {
+            diagnostics = new(ClockDelayRejection.CombinedWidthExceeded, width);
             return ClockProjectionStatus.ClockUncertain;
+        }
+        diagnostics = new(ClockDelayRejection.None, width);
         delay = new((Int128)receiver.Estimate.Nanoseconds - sender.Estimate.Nanoseconds, lower, upper);
         return ClockProjectionStatus.Success;
     }
@@ -62,11 +86,15 @@ public readonly record struct ClockSyncStatistics(int SampleCount, int FitSample
     public bool UsesFallbackRate => FitPairCount == 0;
 }
 
+/// <summary>Signed distances to the fit-window endpoints and distance to the nearest sync midpoint, in client nanoseconds.</summary>
+public readonly record struct ClockAnchorSupport(decimal SinceFirstAnchorNanoseconds, decimal UntilLastAnchorNanoseconds,
+    decimal NearestAnchorDistanceNanoseconds);
+
 /// <summary>Immutable model for a single client and server epoch, with bracketing support.</summary>
 public sealed class ClockMap
 {
     internal const long PpmScale = 1_000_000;
-    internal const long MaximumAnchorAgeNanoseconds = 3_000_000_000;
+    public const long MaximumAnchorAgeNanoseconds = 3_000_000_000;
 
     private readonly ClockRegion region;
     private readonly ClockVertex point;
@@ -99,15 +127,21 @@ public sealed class ClockMap
     /// <summary>Upper feasible drift in ppm, rounded up to decimal precision.</summary>
     public decimal MaximumDriftPpm => region.Vertices.Max(v => v.DriftPpm).ToDecimal(direction: 1);
 
-    public ClockProjectionStatus TryProject(LocalTimestamp timestamp, out ServerTimeProjection projection)
+    public ClockProjectionStatus TryProject(LocalTimestamp timestamp, out ServerTimeProjection projection) =>
+        TryProject(timestamp, out projection, out _);
+
+    public ClockProjectionStatus TryProject(LocalTimestamp timestamp, out ServerTimeProjection projection,
+        out ClockAnchorSupport? support)
     {
         projection = default;
+        support = null;
         if (timestamp.Epoch != ClientEpoch)
             return ClockProjectionStatus.EpochMismatch;
         long c = timestamp.Nanoseconds;
-        var support = CheckSupport(c, c);
-        if (support != ClockProjectionStatus.Success)
-            return support;
+        var status = CheckSupport(c, c, out decimal nearest);
+        support = new(c - anchors[0], anchors[^1] - c, nearest);
+        if (status != ClockProjectionStatus.Success)
+            return status;
 
         long pad = Assumptions.NonAffineNanoseconds;
         var lo = region.Vertices.Min(v => region.Project(v, c)) - pad;
@@ -141,7 +175,7 @@ public sealed class ClockMap
         var estimate = region.Unproject(point, timestamp.Estimate.Nanoseconds);
         if (!TryRoundBounds(estimate, lo, hi, out var rounded))
             return ClockProjectionStatus.Overflow;
-        var support = CheckSupport(rounded.Lower, rounded.Upper);
+        var support = CheckSupport(rounded.Lower, rounded.Upper, out _);
         if (support != ClockProjectionStatus.Success)
             return support;
         projection = new(new(ClientEpoch, rounded.Estimate), new(ClientEpoch, rounded.Lower),
@@ -149,11 +183,12 @@ public sealed class ClockMap
         return ClockProjectionStatus.Success;
     }
 
-    private ClockProjectionStatus CheckSupport(decimal lower, decimal upper)
+    private ClockProjectionStatus CheckSupport(decimal lower, decimal upper, out decimal nearest)
     {
+        nearest = Distance(lower);
         if (lower <= anchors[0] || upper >= anchors[^1])
             return ClockProjectionStatus.Unbracketed;
-        if (Distance(lower) > MaximumAnchorAgeNanoseconds || Distance(upper) > MaximumAnchorAgeNanoseconds)
+        if (nearest > MaximumAnchorAgeNanoseconds || (upper != lower && Distance(upper) > MaximumAnchorAgeNanoseconds))
             return ClockProjectionStatus.ClockUncertain;
         for (int i = 1; i < anchors.Length; i++)
         {

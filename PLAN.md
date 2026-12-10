@@ -4,12 +4,12 @@
 
 ## Экспериментальная ветка приёмки консольного MVP
 
-Пользовательская проба запускается через [QUICKSTART.md](QUICKSTART.md). Реализация объединяет захват, DSP и транспорт первой фразы. `src/Client` содержит CLI, команды `record` и `match` работают автономно. `src/Protocol` и `src/Server` ведут одну пробу на пару сокетов, тест Kestrel входит в Microsoft.Testing.Platform. Изначальные критерии полевого допуска остаются в этапах 4–7. Текущие P1 в Core, независимый корпус речи, полный бюджет ошибок, реальный Broadcast и двухмашинная приёмка остаются открытыми задачами.
+Пользовательская проба запускается через [QUICKSTART.md](QUICKSTART.md). Реализация объединяет захват, DSP и транспорт первой фразы. `src/Client` содержит CLI, команды `record` и `match` работают автономно. `src/Protocol` и `src/Server` ведут одну пробу на пару сокетов, тест Kestrel входит в Microsoft.Testing.Platform. Первый звонок дал `Matched` и отказ по суммарной ширине интервала часов. Для следующей попытки собрать диагностические строки обеих карт, а на B сравнить read age на том же endpoint при локальном воспроизведении и при звонке. Независимый корпус речи, полный бюджет ошибок, реальный Broadcast и двухмашинная приёмка остаются открытыми задачами этапов 4–7.
 
 ```powershell
 dotnet restore DelayMeasure.slnx --locked-mode
 dotnet build DelayMeasure.slnx -c Release --no-restore
-dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 195 --no-ansi --no-progress
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 202 --no-ansi --no-progress
 dotnet publish src/Client/Client.csproj -c Release -r win-x64 --self-contained true -p:NuGetLockFilePath=packages.win-x64.lock.json -p:RestoreLockedMode=true -o artifacts/client-win-x64
 ```
 

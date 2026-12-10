@@ -77,10 +77,20 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
                 diagnostic = status.ToString();
                 if (status == ClockSyncStatus.Ready)
                 {
-                    var projected = map!.TryProject(stamp, out var projection);
+                    var projected = map!.TryProject(stamp, out var projection, out var support);
+                    var rtt = map.Statistics;
+                    diagnostic = $"{projected} | mapVersion={map.Version} | QPC epoch={stamp.Epoch.Id} | " +
+                        $"map QPC epoch={map.ClientEpoch.Id} | server epoch={map.ServerEpoch.Id} | " +
+                        $"sync samples={rtt.SampleCount}, RTT min/median/p95=" +
+                        $"{rtt.MinimumRttNanoseconds / 1_000_000:F3}/{rtt.MedianRttNanoseconds / 1_000_000:F3}/" +
+                        $"{rtt.P95RttNanoseconds / 1_000_000:F3} ms";
+                    if (support is { } anchors)
+                        diagnostic += $" | marker minus first anchor={anchors.SinceFirstAnchorNanoseconds / 1_000_000:F3} ms, " +
+                            $"last anchor minus marker={anchors.UntilLastAnchorNanoseconds / 1_000_000:F3} ms, " +
+                            $"nearest anchor={anchors.NearestAnchorDistanceNanoseconds / 1_000_000:F3} ms " +
+                            $"(limit {ClockMap.MaximumAnchorAgeNanoseconds / 1_000_000} ms)";
                     if (projected == ClockProjectionStatus.Success)
-                        return (projection, projected.ToString());
-                    diagnostic = projected.ToString();
+                        return (projection, diagnostic);
                     if (projected != ClockProjectionStatus.Unbracketed)
                         break;
                 }
