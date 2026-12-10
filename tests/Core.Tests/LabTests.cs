@@ -13,6 +13,76 @@ namespace DelayMeasure.Core.Tests;
 public sealed class LabTests
 {
     [Fact]
+    public async Task TrustedPairRunsThreeTrialsAndNeverCapturesWhileWaiting()
+    {
+        await using var test = await LocalLab.Start();
+        var (source, receiver) = SyntheticSpeech.Create(distorted: true);
+        var a = new SyntheticAudio(SyntheticSpeech.SourceRate, _ => source, TimeSpan.FromSeconds(2.4));
+        var b = new SyntheticAudio(SyntheticSpeech.ReceiverRate, _ => receiver, TimeSpan.FromSeconds(3.7));
+        var peer = new TrustedPeer("B", test.Address.AbsoluteUri, Wire.NewSecret());
+        var output = new PairingOutput();
+        using var controllerLog = new StringWriter();
+        var agent = test.Run(b, output).Receiver("b-test", test.Token, test.Root, peer with { Name = "A" }, test.Root);
+        await output.TrustedReady.Task.WaitAsync(test.Token);
+        await test.Denied("a", test.Access, HttpStatusCode.Forbidden);
+        await test.Denied("a", peer.Locator, HttpStatusCode.Forbidden);
+        await test.Denied("a", peer.Proof(Wire.NewSecret()), HttpStatusCode.Forbidden);
+        Assert.False(output.Code.Task.IsCompleted);
+        Assert.Equal(0, b.Starts);
+        Assert.Equal(0, a.Starts);
+
+        var options = new LabOptions("playback", 3, test.Root, 500, "local test", 50)
+        { SaveAudio = true, PlaybackWaveSha256 = new string('A', 64) };
+        Assert.Equal(0, await test.Run(a, controllerLog).Sender(null, "a-test", options,
+            _ => Task.CompletedTask, test.Token, peer));
+        Assert.Equal(0, await agent);
+        Assert.Equal(3, a.Starts);
+        Assert.Equal(3, b.Starts);
+        Assert.Equal(6, Directory.GetFiles(test.Root, "*.wav", SearchOption.AllDirectories).Length);
+
+        using var results = test.Results();
+        string json = results.RootElement.GetRawText();
+        foreach (string secret in new[] { test.Access, peer.Secret, peer.Locator })
+        {
+            Assert.DoesNotContain(secret, json);
+            Assert.DoesNotContain(secret, controllerLog.ToString());
+        }
+        Assert.Equal(options.PlaybackWaveSha256, results.RootElement.GetProperty("playbackWaveSha256").GetString());
+        using var latest = new StringWriter();
+        Assert.Equal(0, LatestReport.Print(test.Root, latest));
+        Assert.Contains("3/3 attempts started, 3 completed", latest.ToString());
+        Assert.Contains("results.json", latest.ToString());
+        Assert.Contains("receiver.json", latest.ToString());
+        Assert.Contains("-b.wav", latest.ToString());
+    }
+
+    [Fact]
+    public async Task TrustedRendezvousRejectsForgedProofAndRefusesCodeReplay()
+    {
+        await using var test = await LocalLab.Start();
+        var peer = new TrustedPeer("B", test.Address.AbsoluteUri, Wire.NewSecret());
+        string nonce = Wire.NewSecret();
+        string join = peer.JoinCode(nonce);
+        using var forged = await test.Register(peer.Locator, nonce, Wire.NewSecret(), Wire.NewSecret());
+        Assert.Null((await test.Read(forged)).Text);
+        var error = await Assert.ThrowsAsync<LabException>(() => TrustedPair.Discover(test.Address, test.Access, peer, test.Token));
+        Assert.Equal("TrustedPeerVerificationFailed", error.Code);
+        await test.Denied("a", join, HttpStatusCode.Forbidden);
+
+        // A second independent enrollment can proceed without using the forged slot.
+        peer = peer with { Secret = Wire.NewSecret() };
+        join = peer.JoinCode(nonce);
+        using var b = await test.Register(peer.Locator, nonce, peer.Proof(nonce), join);
+        Assert.Null((await test.Read(b)).Text);
+        Assert.Equal(join, await TrustedPair.Discover(test.Address, test.Access, peer, test.Token));
+        await test.Denied("a", peer.Proof(nonce), HttpStatusCode.Forbidden);
+        using var a = await test.Connect("a", join);
+        Assert.Equal("welcome", (await test.Read(a)).Kind);
+        await test.Denied("a", join, HttpStatusCode.Forbidden);
+        Assert.Equal("error", (await test.Send(a, new("lab-start", TrialId: Guid.NewGuid()))).Kind);
+    }
+
+    [Fact]
     public async Task KestrelRejectsOutsiderWrongProtocolAndCrossTrialMessages()
     {
         await using var test = await LocalLab.Start();
@@ -477,10 +547,13 @@ public sealed class LabTests
     {
         public override Encoding Encoding => Encoding.UTF8;
         public TaskCompletionSource<string> Code { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource TrustedReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override void WriteLine(string? value)
         {
             if (value?.StartsWith("One-time lab pairing code", StringComparison.Ordinal) == true)
                 Code.TrySetResult(value.Split(' ')[^1]);
+            if (value?.StartsWith("Trusted sender", StringComparison.Ordinal) == true)
+                TrustedReady.TrySetResult();
         }
     }
 
@@ -524,6 +597,7 @@ public sealed class LabTests
     private sealed class LocalLab(Process process, Uri address, string access, CancellationTokenSource timeout) : IAsyncDisposable
     {
         public string Access => access;
+        public Uri Address => address;
         public CancellationToken Token => timeout.Token;
         public string Root { get; } = Directory.CreateTempSubdirectory("dlm-lab-test-").FullName;
 
@@ -548,6 +622,24 @@ public sealed class LabTests
             try
             {
                 await socket.ConnectAsync(new(address, "lab/" + role), Token);
+                return socket;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        public async Task<ClientWebSocket> Register(string locator, string nonce, string proof, string code)
+        {
+            var socket = Socket(code, LabProtocol.Subprotocol, access);
+            socket.Options.SetRequestHeader(LabPairing.LocatorHeader, locator);
+            socket.Options.SetRequestHeader(LabPairing.NonceHeader, nonce);
+            socket.Options.SetRequestHeader(LabPairing.ProofHeader, proof);
+            try
+            {
+                await socket.ConnectAsync(new(address, LabPairing.ReceiverPath), Token);
                 return socket;
             }
             catch

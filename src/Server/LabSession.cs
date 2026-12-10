@@ -22,6 +22,10 @@ internal sealed class LabSession : IDisposable
     public Guid Id { get; } = Guid.NewGuid();
     public CancellationToken Token { get; }
     public bool ReceiverAcknowledged { get { lock (gate) return acknowledged; } }
+    public bool CanJoin { get { lock (gate) return Joinable(); } }
+
+    private bool Joinable() => !joined && !Token.IsCancellationRequested &&
+        Stopwatch.GetElapsedTime(created).TotalSeconds < LabProtocol.PairingSeconds;
 
     public void AcknowledgeReceiver()
     {
@@ -33,7 +37,7 @@ internal sealed class LabSession : IDisposable
     {
         lock (gate)
         {
-            if (joined || Token.IsCancellationRequested || Stopwatch.GetElapsedTime(created).TotalSeconds >= LabProtocol.PairingSeconds)
+            if (!Joinable())
                 return false;
             joined = true;
             lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.SessionSeconds));

@@ -6,80 +6,77 @@ namespace DelayMeasure.Client;
 
 internal static class LabCli
 {
-    public static Task<int> Agent(string device, string[] arguments, CancellationToken token)
+    public static Task<int> Agent(string? device, string[] arguments, CancellationToken token)
     {
-        string? root = arguments switch
-        {
-            ["--consent"] => null,
-            ["--consent", "--save-audio"] => Path.GetFullPath("lab-audio"),
-            ["--consent", "--save-audio", "--reports", var directory] => Path.GetFullPath(directory),
-            _ => throw new ArgumentException("Run DelayMeter lab-agent --help.")
-        };
+        var options = Parse(arguments, sender: false);
+        var store = SettingsStore.Local();
+        var settings = store.Load();
+        RequireRole(device, settings, "b");
+        string endpoint = Resolve(ProbeMode.Loopback, device, settings.B).Id;
+        var (server, access) = store.Connection(settings);
+        var peer = Peer(store, "b", server, options, useProfile: device is null);
+        string reports = Path.GetFullPath(options.Values.GetValueOrDefault("--reports", store.Reports));
         Console.WriteLine("Lab consent: record only the private test call on the selected final output, one window per trial.");
-        if (root is not null)
+        if (options.SaveAudio)
             Console.WriteLine("Audio retention consent: keep the complete local capture for paired, mutually authorized trials.");
-        return Connect().Receiver(Program.Endpoint(ProbeMode.Loopback, device), token, root);
+        return Connect(server, access).Receiver(endpoint, token, options.SaveAudio ? reports : null, peer, reports);
     }
 
-    public static async Task<int> Sender(string device, string[] arguments, CancellationToken token)
+    public static async Task<int> Sender(string? device, string[] arguments, CancellationToken token)
     {
-        var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        bool consent = false, saveAudio = false;
-        for (int i = 0; i < arguments.Length; i++)
-        {
-            string key = arguments[i];
-            if (key == "--consent" && !consent)
-            {
-                consent = true;
-                continue;
-            }
-            if (key == "--save-audio" && !saveAudio)
-            {
-                saveAudio = true;
-                continue;
-            }
-            if (key is not ("--rounds" or "--mode" or "--wav" or "--output" or "--volume" or "--pause-ms" or "--reports") ||
-                i + 1 == arguments.Length || arguments[i + 1].StartsWith("--", StringComparison.Ordinal) ||
-                !options.TryAdd(key, arguments[++i]))
-                throw new ArgumentException("Invalid lab options. Run DelayMeter lab --help.");
-        }
-        if (!consent)
-            throw new ArgumentException("Lab capture requires --consent from each participant.");
-        string mode = options.GetValueOrDefault("--mode", "manual");
+        var options = Parse(arguments, sender: true);
+        var store = SettingsStore.Local();
+        var settings = store.Load();
+        RequireRole(device, settings, "a");
+        var saved = settings.A;
+        var values = options.Values;
+        string mode = values.GetValueOrDefault("--mode", device is null ? saved?.Mode ?? "manual" : "manual");
         if (mode is not ("manual" or "playback"))
             throw new ArgumentException("Lab mode must be manual or playback.");
 
-        string? path = options.GetValueOrDefault("--wav");
-        string? speaker = options.GetValueOrDefault("--output");
         bool playback = mode == "playback";
-        if (playback ? path is null || speaker is null : path is not null || speaker is not null || options.ContainsKey("--volume"))
-            throw new ArgumentException("Set --wav and --output in playback mode. Playback options apply only in playback mode.");
-        int rounds = Number("--rounds", 10, 1, LabProtocol.MaximumRounds);
-        int pause = Number("--pause-ms", 1500, 500, 10000);
-        int volume = Number("--volume", LabPlayback.DefaultVolumePercent, 1, LabPlayback.MaximumVolumePercent);
-        string root = Path.GetFullPath(options.GetValueOrDefault("--reports", "lab-results"));
-        string endpoint = Program.Endpoint(ProbeMode.Capture, device);
-        string? render = speaker is null ? null : Program.Endpoint(ProbeMode.Loopback, speaker);
-        string? renderName = render is null ? null : WasapiProbe.List(ProbeMode.Loopback).First(d => d.Id == render).Name;
+        if (!playback && (values.ContainsKey("--wav") || values.ContainsKey("--output") || values.ContainsKey("--volume")))
+            throw new ArgumentException("Playback options apply only in playback mode.");
+        string? path = playback ? values.GetValueOrDefault("--wav") ?? saved?.Wave?.Path : null;
+        if (playback && path is null)
+            throw new ArgumentException("Set up the test WAV using DelayMeter setup or provide --wav.");
+        int rounds = Number("--rounds", (device is null ? saved?.Rounds : null) ?? 10, 1, LabProtocol.MaximumRounds);
+        int pause = Number("--pause-ms", (device is null ? saved?.PauseMs : null) ?? 1500, 500, 10000);
+        int volume = Number("--volume", (device is null ? saved?.Volume : null) ?? LabPlayback.DefaultVolumePercent, 1, LabPlayback.MaximumVolumePercent);
+        string root = Path.GetFullPath(values.GetValueOrDefault("--reports", store.Reports));
+        var endpoint = Resolve(ProbeMode.Capture, device, saved?.Microphone);
+        var render = playback ? Resolve(ProbeMode.Loopback, values.GetValueOrDefault("--output"), saved?.Output) : (AudioEndpoint?)null;
         using var player = path is null ? null : new LabPlayback(path, volume);
-        var run = Connect();
+        if (player is not null && !values.ContainsKey("--wav") && player.WaveSha256 != saved?.Wave?.Sha256)
+            throw new InvalidDataException("The saved test WAV has changed. Run DelayMeter setup to validate and save it again.");
+        var (server, access) = store.Connection(settings);
+        var run = Connect(server, access);
         string? code = Environment.GetEnvironmentVariable("DLM_LAB_CODE");
-        if (code?.Length != 64 || !code.All(Uri.IsHexDigit))
-            throw new ArgumentException("Set DLM_LAB_CODE to the one-time pairing code from consenting B.");
+        if (code is not null && values.ContainsKey("--peer"))
+            throw new ArgumentException("DLM_LAB_CODE is set. Clear it to select a trusted peer.");
+        var peer = code is null ? Peer(store, "a", server, options, useProfile: device is null) : null;
+        if (peer is null)
+        {
+            if (code is null && Console.IsInputRedirected)
+                throw new ArgumentException("Set DLM_LAB_CODE to the one-time pairing code from consenting B.");
+            code ??= SetupCli.Secret("One-time pairing code from consenting B");
+            if (code.Length != 64 || !code.All(Uri.IsHexDigit))
+                throw new ArgumentException("Enter the 64-character one-time pairing code from consenting B.");
+        }
 
         Console.WriteLine("Lab consent: record the selected microphone endpoint for each trial, and relay one 1.5 s reference when selected.");
         Console.WriteLine("Confirm all participants consent and the intended endpoints on A and B are selected.");
-        if (saveAudio)
+        if (options.SaveAudio)
             Console.WriteLine("Audio retention consent: keep the complete local capture for paired, mutually authorized trials.");
         if (playback)
             Console.WriteLine("Discord echo cancellation may suppress acoustic playback. Start with low speaker volume; use Manual if suppression is suspected.");
-        return await run.Sender(code, endpoint, new(mode, rounds, root, pause, renderName, playback ? volume : null)
-            { SaveAudio = saveAudio, PlaybackWaveSha256 = player?.WaveSha256 },
-            player is null ? null : cancellation => player.Play(render!, cancellation), token);
+        return await run.Sender(code, endpoint.Id, new(mode, rounds, root, pause, render?.Name, playback ? volume : null)
+            { SaveAudio = options.SaveAudio, PlaybackWaveSha256 = player?.WaveSha256 },
+            player is null ? null : cancellation => player.Play(render!.Value.Id, cancellation), token, peer);
 
         int Number(string name, int fallback, int min, int max)
         {
-            if (!options.TryGetValue(name, out string? value))
+            if (!values.TryGetValue(name, out string? value))
                 return fallback;
             if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number) || number < min || number > max)
                 throw new ArgumentException($"{name} must be from {min} to {max}.");
@@ -87,18 +84,51 @@ internal static class LabCli
         }
     }
 
-    private static LabRun Connect()
+    private static void RequireRole(string? device, LabSettings settings, string role)
     {
-        var address = Environment.GetEnvironmentVariable("DLM_SERVER");
-        var access = Environment.GetEnvironmentVariable("DLM_TOKEN");
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.AbsolutePath != "/" ||
-            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            (uri.Scheme != "wss" && !(uri.Scheme == "ws" && uri.IsLoopback)))
-            throw new ArgumentException("Set DLM_SERVER to wss://host[:port] or use ws://localhost:port for local testing.");
-        if (string.IsNullOrWhiteSpace(access))
-            throw new ArgumentException("Set DLM_TOKEN to the server's access token.");
-        return new(uri, access, new LabAudio(), Console.Out, Countdown);
+        if (device is null && settings.Role != role)
+            throw new ArgumentException($"Run DelayMeter setup and choose role {role.ToUpperInvariant()}, or specify an explicit device.");
     }
+
+    private static AudioEndpoint Resolve(ProbeMode mode, string? selector, SavedEndpoint? saved) => selector is not null
+        ? Program.ResolveEndpoint(WasapiProbe.List(mode), selector)
+        : (saved ?? throw new ArgumentException("Run DelayMeter setup to select an audio device.")).Resolve(WasapiProbe.List(mode));
+
+    private static TrustedPeer? Peer(SettingsStore store, string role, Uri server, Parsed options, bool useProfile)
+    {
+        string? name = options.Values.GetValueOrDefault("--peer");
+        return options.OneTime || !useProfile && name is null ? null : TrustedPeer.Select(store.Peers(role), server, name);
+    }
+
+    private sealed record Parsed(Dictionary<string, string> Values, bool SaveAudio, bool OneTime);
+
+    private static Parsed Parse(string[] arguments, bool sender)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var flags = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            string key = arguments[i];
+            if (key is "--consent" or "--save-audio" or "--one-time")
+            {
+                if (!flags.Add(key))
+                    throw new ArgumentException("Duplicate lab option.");
+                continue;
+            }
+            if (!(key is "--reports" or "--peer" || sender && key is ("--rounds" or "--mode" or "--wav" or "--output" or "--volume" or "--pause-ms")) ||
+                i + 1 == arguments.Length || arguments[i + 1].StartsWith("--", StringComparison.Ordinal) ||
+                !values.TryAdd(key, arguments[++i]))
+                throw new ArgumentException("Invalid lab options. Run DelayMeter lab --help or lab-agent --help.");
+        }
+        if (!flags.Contains("--consent"))
+            throw new ArgumentException("Lab capture requires --consent from each participant, on each launch.");
+        bool oneTime = flags.Contains("--one-time");
+        if (oneTime && values.ContainsKey("--peer"))
+            throw new ArgumentException("Choose either --one-time or --peer.");
+        return new(values, flags.Contains("--save-audio"), oneTime);
+    }
+
+    private static LabRun Connect(Uri server, string access) => new(server, access, new LabAudio(), Console.Out, Countdown);
 
     private static void Countdown(CancellationToken token)
     {

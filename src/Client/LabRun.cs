@@ -19,11 +19,11 @@ internal sealed record LabOptions(string Mode, int Rounds, string ReportRoot, in
 internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWriter output,
     Action<CancellationToken> countdown, string audioOrigin = "WASAPI")
 {
-    public async Task<int> Sender(string code, string endpoint, LabOptions options, Func<CancellationToken, Task>? play,
-        CancellationToken user)
+    public async Task<int> Sender(string? code, string endpoint, LabOptions options, Func<CancellationToken, Task>? play,
+        CancellationToken user, TrustedPeer? peer = null)
     {
         var report = new LabReport(options.Rounds, options.Mode, options.PauseMs, options.PlaybackDevice, options.VolumePercent,
-            audioOrigin);
+            audioOrigin) { PlaybackWaveSha256 = options.PlaybackWaveSha256 };
         LabTrialReport? current = null;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(user);
         lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.SessionSeconds));
@@ -31,6 +31,13 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         LabFault? disconnected = null;
         try
         {
+            if (peer is not null)
+            {
+                output.WriteLine($"Waiting for consenting trusted receiver '{peer.Name}'.");
+                code = await TrustedPair.Discover(server, access, peer, lifetime.Token);
+            }
+            // Give the paired series its full lifetime after discovery.
+            lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.SessionSeconds));
             var welcome = await Connect(socket, true, code, lifetime.Token);
             report.RunId = welcome.RunId;
             using var connection = new TrialConnection(socket, new(welcome.Epoch), new(Guid.NewGuid()), lab: true);
@@ -115,17 +122,26 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         };
     }
 
-    public async Task<int> Receiver(string endpoint, CancellationToken user, string? audioRoot = null)
+    public async Task<int> Receiver(string endpoint, CancellationToken user, string? audioRoot = null,
+        TrustedPeer? peer = null, string? reportRoot = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(user);
         lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.PairingSeconds + LabProtocol.SessionSeconds));
         using var socket = new ClientWebSocket();
         LabFault? disconnected = null;
         bool failedTrial = false;
+        Guid runId = Guid.NewGuid();
+        int started = 0, completed = 0;
+        string status = "Failed";
+        DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
         try
         {
-            var welcome = await Connect(socket, false, null, lifetime.Token);
-            output.WriteLine($"One-time lab pairing code (share privately; expires in {LabProtocol.PairingSeconds} s): {welcome.Text}");
+            var welcome = await Connect(socket, false, null, lifetime.Token, peer);
+            runId = welcome.RunId;
+            if (peer is null)
+                output.WriteLine($"One-time lab pairing code (share privately; expires in {LabProtocol.PairingSeconds} s): {welcome.Text}");
+            else
+                output.WriteLine($"Trusted sender '{peer.Name}' can join this session for {LabProtocol.PairingSeconds} s.");
             output.WriteLine("Waiting with audio capture off. Press Ctrl+C to cancel the session.");
             using var connection = new TrialConnection(socket, new(welcome.Epoch), new(Guid.NewGuid()), lab: true);
             var sync = Monitor(connection, lifetime, fault => disconnected = fault);
@@ -140,15 +156,19 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                     if (state.Kind == "ended")
                     {
                         await connection.Send(new("lab-ack"), lifetime.Token);
+                        status = failedTrial ? "Failed" : "Completed";
                         return failedTrial ? 1 : 0;
                     }
                     if (state.Kind == "armed" && state.TrialId != Guid.Empty && state.TrialId != previous)
                     {
                         previous = state.TrialId;
+                        started++;
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                         attempt.CancelAfter(TimeSpan.FromSeconds(LabProtocol.TrialSeconds));
                         failedTrial = !await ReceiveTrial(connection, endpoint, welcome.RunId, previous,
                             state.SaveAudio ? audioRoot : null, attempt.Token, lifetime.Token);
+                        if (!failedTrial)
+                            completed++;
                     }
                     else
                         await Task.Delay(200, lifetime.Token);
@@ -164,8 +184,14 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         catch (Exception error) when (IsSessionError(error))
         {
             var fault = user.IsCancellationRequested ? new LabFault("Cancelled") : disconnected ?? Describe(error);
+            status = fault.Code;
             output.WriteLine($"Lab agent stopped: {fault.Code}.");
             return fault.Code == "Cancelled" || fault.Code.EndsWith("Timeout", StringComparison.Ordinal) ? 3 : 1;
+        }
+        finally
+        {
+            if (reportRoot is not null)
+                LatestReport.SaveReceiver(reportRoot, runId, status, started, completed, startedUtc);
         }
     }
 
@@ -399,7 +425,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         }
     }
 
-    private async Task<Message> Connect(ClientWebSocket socket, bool sender, string? code, CancellationToken token)
+    private async Task<Message> Connect(ClientWebSocket socket, bool sender, string? code, CancellationToken token,
+        TrustedPeer? peer = null)
     {
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token);
         handshake.CancelAfter(TimeSpan.FromSeconds(TrialTiming.ExchangeSeconds));
@@ -408,9 +435,18 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         socket.Options.AddSubProtocol(LabProtocol.Subprotocol);
         if (sender)
             socket.Options.SetRequestHeader(LabProtocol.PairingHeader, code);
+        if (peer is not null)
+        {
+            string nonce = Wire.NewSecret();
+            socket.Options.SetRequestHeader(LabPairing.LocatorHeader, peer.Locator);
+            socket.Options.SetRequestHeader(LabPairing.NonceHeader, nonce);
+            socket.Options.SetRequestHeader(LabPairing.ProofHeader, peer.Proof(nonce));
+            socket.Options.SetRequestHeader(LabProtocol.PairingHeader, peer.JoinCode(nonce));
+        }
         try
         {
-            await socket.ConnectAsync(new Uri(server, sender ? "/lab/a" : "/lab/b"), handshake.Token);
+            string path = sender ? "/lab/a" : peer is null ? "/lab/b" : LabPairing.ReceiverPath;
+            await socket.ConnectAsync(new Uri(server, path), handshake.Token);
         }
         catch (WebSocketException) when (socket.HttpStatusCode is HttpStatusCode.UpgradeRequired or HttpStatusCode.NotFound)
         {
@@ -418,7 +454,11 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         }
         catch (WebSocketException) when (socket.HttpStatusCode == HttpStatusCode.Forbidden)
         {
-            throw new LabException("PairingDenied");
+            throw new LabException(peer is null ? "PairingDenied" : "IncompatibleTrustedPairing");
+        }
+        catch (WebSocketException) when (socket.HttpStatusCode == HttpStatusCode.Conflict)
+        {
+            throw new LabException("TrustedReceiverAlreadyWaiting");
         }
         catch (WebSocketException) when (socket.HttpStatusCode == HttpStatusCode.Unauthorized)
         {
@@ -428,7 +468,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             throw new LabException("IncompatibleLabProtocol");
         var welcome = await Wire.ReadMessage(socket, handshake.Token);
         if (welcome.Kind != "welcome" || welcome.RunId == Guid.Empty || welcome.Epoch == Guid.Empty ||
-            !sender && (welcome.Text?.Length != 64 || !welcome.Text.All(Uri.IsHexDigit)))
+            !sender && peer is null && (welcome.Text?.Length != 64 || !welcome.Text.All(Uri.IsHexDigit)) ||
+            peer is not null && welcome.Text is not null)
             throw new InvalidDataException("Invalid lab welcome.");
         return welcome;
     }
@@ -522,8 +563,9 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         _ => new("LabOperationFailed", error.HResult)
     };
 
-    private sealed class LabException(string code) : Exception
-    {
-        public string Code => code;
-    }
+}
+
+internal sealed class LabException(string code) : Exception
+{
+    public string Code => code;
 }

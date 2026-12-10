@@ -18,8 +18,13 @@ internal static class Program
         ["self-test"] = "[synthetic-WAV-directory]",
         ["play"] = "<file.wav> <output-number|ID>",
         ["discord"] = "a|b <number|ID> --consent",
-        ["lab-agent"] = "b <loopback-number|ID> --consent [--save-audio [--reports <directory>]]",
-        ["lab"] = "a <mic-number|ID> --consent [--rounds 1..30] [--mode manual|playback] " +
+        ["setup"] = "",
+        ["config"] = "[show|token [ssh|clear]|reset]",
+        ["trust"] = "[list|add|revoke <name>|clear]",
+        ["report"] = "latest",
+        ["lab-agent"] = "[b <loopback-number|ID>] --consent [--save-audio] [--reports <directory>] [--peer <name>|--one-time]",
+        ["lab"] = "[a <mic-number|ID>] --consent [--rounds 1..30] [--mode manual|playback] " +
+            "[--peer <name>|--one-time] " +
             "[--wav <file.wav> --output <speaker-number|ID> --volume 1..50] [--pause-ms 500..10000] [--reports <directory>] [--save-audio]",
         ["lab-control"] = "<mic-number|ID> <playback-number|ID> <speech.wav> <volume 1..50> <directory> --consent --save-audio",
         ["analyze-audio"] = "--a <a.wav> --b <b.wav> --output <analysis.json> [--lab-results <results.json>]",
@@ -27,7 +32,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.ASCII;
+        Console.OutputEncoding = Encoding.UTF8;
         CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
@@ -66,10 +71,22 @@ internal static class Program
                     return 0;
                 case ["discord", var role, var device, "--consent"]:
                     return await DiscordTrial.Run(ParseMode(role), device, cancel.Token);
+                case ["setup"]:
+                    return await SetupCli.Setup(SettingsStore.Local(), cancel.Token);
+                case ["config", .. var config]:
+                    return await SetupCli.Config(SettingsStore.Local(), config, cancel.Token);
+                case ["trust", .. var trust]:
+                    return SetupCli.Trust(SettingsStore.Local(), trust);
+                case ["report", "latest"]:
+                    return LatestReport.Print(SettingsStore.Local().Reports, Console.Out);
                 case ["lab-agent", "b", var device, .. var agentOptions]:
                     return await LabCli.Agent(device, agentOptions, cancel.Token);
                 case ["lab", "a", var device, .. var options]:
                     return await LabCli.Sender(device, options, cancel.Token);
+                case ["lab-agent", .. var agentOptions]:
+                    return await LabCli.Agent(null, agentOptions, cancel.Token);
+                case ["lab", .. var labOptions]:
+                    return await LabCli.Sender(null, labOptions, cancel.Token);
                 case ["lab-control", var mic, var render, var wav, var volumeText, var root, "--consent", "--save-audio"]:
                     if (!int.TryParse(volumeText, NumberStyles.None, CultureInfo.InvariantCulture, out int volume))
                         throw new ArgumentException("Specify the volume as an integer from 1 to 50.");
@@ -103,7 +120,8 @@ internal static class Program
             return 1;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or InvalidOperationException or
-            UnauthorizedAccessException or NotSupportedException or OverflowException or System.Text.Json.JsonException)
+            UnauthorizedAccessException or NotSupportedException or OverflowException or System.Text.Json.JsonException or
+            System.Security.Cryptography.CryptographicException or System.ComponentModel.Win32Exception)
         {
             Console.Error.WriteLine(error.Message);
             return 1;
@@ -247,13 +265,16 @@ internal static class Program
         _ => throw new ArgumentException("Specify mic or loopback for record, or a or b for discord.")
     };
 
-    internal static string Endpoint(ProbeMode mode, string selector)
+    internal static string Endpoint(ProbeMode mode, string selector) =>
+        ResolveEndpoint(WasapiProbe.List(mode), selector).Id;
+
+    internal static AudioEndpoint ResolveEndpoint(IReadOnlyList<AudioEndpoint> endpoints, string selector)
     {
-        var endpoints = WasapiProbe.List(mode);
         if (int.TryParse(selector, out int index) && index >= 1 && index <= endpoints.Count)
-            return endpoints[index - 1].Id;
-        if (endpoints.Any(device => device.Id == selector))
-            return selector;
+            return endpoints[index - 1];
+        foreach (var endpoint in endpoints)
+            if (endpoint.Id == selector)
+                return endpoint;
         throw new ArgumentException("Audio device not found. Run list to see active devices.");
     }
 

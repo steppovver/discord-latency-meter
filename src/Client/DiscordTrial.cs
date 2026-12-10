@@ -10,14 +10,7 @@ internal static class DiscordTrial
 {
     public static async Task<int> Run(ProbeMode mode, string selector, CancellationToken userToken)
     {
-        var address = Environment.GetEnvironmentVariable("DLM_SERVER");
-        var access = Environment.GetEnvironmentVariable("DLM_TOKEN");
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.AbsolutePath != "/" ||
-            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            (uri.Scheme != "wss" && !(uri.Scheme == "ws" && uri.IsLoopback)))
-            throw new ArgumentException("Set DLM_SERVER to wss://host[:port] or use ws://localhost:port for local testing.");
-        if (string.IsNullOrWhiteSpace(access))
-            throw new ArgumentException("Set DLM_TOKEN to the server's access token.");
+        var (uri, access) = SettingsStore.Local().Connection();
 
         string endpoint = Program.Endpoint(mode, selector);
         bool sender = mode == ProbeMode.Capture;

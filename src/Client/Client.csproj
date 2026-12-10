@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="RussianTestPhrase.txt" />
     <None Include="../../tools/field-report.ps1" Link="field-report.ps1" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="DelayMeasure.Core.Tests" />
     <ProjectReference Include="../WindowsAudio/WindowsAudio.csproj" />

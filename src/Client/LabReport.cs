@@ -64,6 +64,7 @@ internal sealed class LabReport(int requested, string mode, int pauseMs, string?
     public int PauseMs => pauseMs;
     public string? PlaybackDevice => playbackDevice;
     public int? VolumePercent => volumePercent;
+    public string? PlaybackWaveSha256 { get; init; }
     public int RequestedTrials => requested;
     public ClientBuild ABuild => Build;
     public ClientBuild? BBuild { get; set; }
@@ -87,18 +88,22 @@ internal sealed class LabReport(int requested, string mode, int pauseMs, string?
     public string Save(string root)
     {
         string directory = Path.GetFullPath(Path.Combine(root, RunId.ToString("N")));
-        Directory.CreateDirectory(directory);
-        Write("results.json", JsonSerializer.Serialize(this, Json));
-        Write("summary.md", Summary());
+        WriteFile(directory, "results.json", JsonSerializer.Serialize(this, Json));
+        WriteFile(directory, "summary.md", Summary());
         return directory;
+    }
 
-        void Write(string name, string content)
+    internal static void WriteFile(string directory, string name, string content)
+    {
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, name);
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            string path = Path.Combine(directory, name);
-            string temp = path + ".tmp";
             File.WriteAllText(temp, content);
             File.Move(temp, path, overwrite: true);
         }
+        finally { File.Delete(temp); }
     }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };

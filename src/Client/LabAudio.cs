@@ -32,6 +32,7 @@ internal sealed class LabPlayback : IDisposable
     private readonly float[] samples;
     private readonly WaveFormat format;
     public string WaveSha256 { get; }
+    internal int FrameCount => samples.Length / format.Channels;
 
     public LabPlayback(string path, int volumePercent)
     {
@@ -49,6 +50,7 @@ internal sealed class LabPlayback : IDisposable
             sourceFormat.Encoding == WaveFormatEncoding.IeeeFloat && sourceFormat.BitsPerSample != 32 ||
             sourceFormat.Encoding is not (WaveFormatEncoding.Pcm or WaveFormatEncoding.IeeeFloat) ||
             sourceFormat.BlockAlign != sourceFormat.Channels * (sourceFormat.BitsPerSample / 8) ||
+            sourceFormat.AverageBytesPerSecond != sourceFormat.SampleRate * sourceFormat.BlockAlign ||
             wav.Length % sourceFormat.BlockAlign != 0 ||
             wav.Length < 1.5 * sourceFormat.AverageBytesPerSecond || wav.Length > 4L * sourceFormat.AverageBytesPerSecond)
             throw new ArgumentException("Use a 1.5 to 4 second mono or stereo PCM or float WAV at 8-96 kHz.");

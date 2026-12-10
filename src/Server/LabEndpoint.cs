@@ -11,6 +11,7 @@ internal static class LabEndpoint
     public static void Map(WebApplication app, ServerClockEpoch epoch, string accessToken)
     {
         var sessions = new ConcurrentDictionary<string, LabSession>();
+        var offers = new ConcurrentDictionary<string, (LabSession Session, LabPairOffer Offer)>();
         var capacity = new SemaphoreSlim(8);
         app.MapGet("/lab/{role}", async (HttpContext context, string role) =>
         {
@@ -19,7 +20,23 @@ internal static class LabEndpoint
                 context.Response.StatusCode = 401;
                 return;
             }
-            if (!context.WebSockets.IsWebSocketRequest || context.Request.Headers.ContainsKey("Origin"))
+            if (context.Request.Headers.ContainsKey("Origin"))
+            {
+                context.Response.StatusCode = 400;
+                return;
+            }
+            string locator = context.Request.Headers[LabPairing.LocatorHeader].ToString();
+            if (role == "peer")
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                if (!LabPairing.IsSecret(locator) || !offers.TryGetValue(locator, out var peer) ||
+                    !peer.Session.CanJoin)
+                    context.Response.StatusCode = 404;
+                else
+                    await context.Response.WriteAsJsonAsync(peer.Offer, context.RequestAborted);
+                return;
+            }
+            if (!context.WebSockets.IsWebSocketRequest)
             {
                 context.Response.StatusCode = 400;
                 return;
@@ -31,22 +48,39 @@ internal static class LabEndpoint
             }
 
             bool sender = role == "a";
+            bool trusted = role == "trusted-b";
             LabSession session;
             string code;
-            if (role == "b")
+            if (role == "b" || trusted)
             {
+                string nonce = context.Request.Headers[LabPairing.NonceHeader].ToString();
+                string proof = context.Request.Headers[LabPairing.ProofHeader].ToString();
+                code = trusted ? context.Request.Headers[LabProtocol.PairingHeader].ToString() : Wire.NewSecret();
+                if (trusted && !(LabPairing.IsSecret(locator) && LabPairing.IsSecret(nonce) &&
+                    LabPairing.IsSecret(proof) && LabPairing.IsSecret(code)))
+                {
+                    context.Response.StatusCode = 400;
+                    return;
+                }
                 if (!capacity.Wait(0))
                 {
                     context.Response.StatusCode = 503;
                     return;
                 }
-                code = Wire.NewSecret();
                 session = new LabSession();
                 if (!sessions.TryAdd(code, session))
                 {
                     session.Dispose();
                     capacity.Release();
                     context.Response.StatusCode = 503;
+                    return;
+                }
+                if (trusted && !offers.TryAdd(locator, (session, new(nonce, proof))))
+                {
+                    sessions.TryRemove(new KeyValuePair<string, LabSession>(code, session));
+                    session.Dispose();
+                    capacity.Release();
+                    context.Response.StatusCode = 409;
                     return;
                 }
             }
@@ -59,7 +93,7 @@ internal static class LabEndpoint
                     return;
                 }
                 session = found;
-                sessions.TryRemove(code, out _);
+                sessions.TryRemove(new KeyValuePair<string, LabSession>(code, session));
             }
 
             try
@@ -68,7 +102,8 @@ internal static class LabEndpoint
                     context.RequestAborted, session.Token, app.Lifetime.ApplicationStopping);
                 var token = lifetime.Token;
                 using var socket = await context.WebSockets.AcceptWebSocketAsync(LabProtocol.Subprotocol);
-                await Wire.WriteMessage(socket, new("welcome", epoch.Id, Text: sender ? null : code, RunId: session.Id), token);
+                await Wire.WriteMessage(socket, new("welcome", epoch.Id, Text: sender || trusted ? null : code,
+                    RunId: session.Id), token);
                 while (!token.IsCancellationRequested)
                 {
                     Message request;
@@ -127,7 +162,9 @@ internal static class LabEndpoint
                         try { await Task.Delay(Timeout.InfiniteTimeSpan, session.Token); }
                         catch (OperationCanceledException) { }
                     }
-                    sessions.TryRemove(code, out _);
+                    if (trusted)
+                        offers.TryRemove(locator, out _);
+                    sessions.TryRemove(new KeyValuePair<string, LabSession>(code, session));
                     session.Dispose();
                     capacity.Release();
                 }
