@@ -22,10 +22,17 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
         return;
     }
-    if (!context.WebSockets.IsWebSocketRequest || !context.WebSockets.WebSocketRequestedProtocols.Contains(Wire.Subprotocol)
-        || context.Request.Headers.ContainsKey("Origin"))
+    if (!context.WebSockets.IsWebSocketRequest || context.Request.Headers.ContainsKey("Origin"))
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        return;
+    }
+    var requested = context.WebSockets.WebSocketRequestedProtocols;
+    string? protocol = requested.Contains(Wire.Subprotocol) ? Wire.Subprotocol :
+        requested.Contains(Wire.LegacySubprotocol) ? Wire.LegacySubprotocol : null;
+    if (protocol is null)
+    {
+        context.Response.StatusCode = StatusCodes.Status426UpgradeRequired;
         return;
     }
 
@@ -40,7 +47,7 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
             return;
         }
         invitation = Wire.NewSecret();
-        trial = new Trial();
+        trial = new Trial(protocol);
         if (!sessions.TryAdd(invitation, trial))
         {
             capacity.Release();
@@ -52,7 +59,17 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
     else
     {
         invitation = context.Request.Headers[Wire.InvitationHeader].ToString();
-        if (role != "b" || !sessions.TryGetValue(invitation, out Trial? found) || !found.TryJoin())
+        if (role != "b" || !sessions.TryGetValue(invitation, out Trial? found))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+        if (!requested.Contains(found.Subprotocol))
+        {
+            context.Response.StatusCode = StatusCodes.Status426UpgradeRequired;
+            return;
+        }
+        if (!found.TryJoin())
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
@@ -60,12 +77,13 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
         trial = found;
     }
 
+    bool receiverReported = false;
     try
     {
         using var tokenSource = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted, trial.Token, app.Lifetime.ApplicationStopping);
         CancellationToken token = tokenSource.Token;
-        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync(Wire.Subprotocol);
+        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync(trial.Subprotocol);
         await Wire.WriteMessage(socket, new("welcome", epoch.Id, Text: sender ? invitation : null), token);
         while (!token.IsCancellationRequested)
         {
@@ -80,6 +98,16 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
             }
 
             var reply = trial.Handle(sender, request, epoch);
+            if (!sender && trial.Subprotocol == Wire.Subprotocol && request.Kind == "result" && reply.Message.Kind == "ok")
+            {
+                // B has finished. Keep the result available to A even if B closes first.
+                receiverReported = true;
+                using var acknowledge = CancellationTokenSource.CreateLinkedTokenSource(
+                    context.RequestAborted, app.Lifetime.ApplicationStopping);
+                acknowledge.CancelAfter(TimeSpan.FromSeconds(TrialTiming.ExchangeSeconds));
+                await Wire.WriteMessage(socket, reply.Message, acknowledge.Token);
+                continue;
+            }
             if (reply.Audio is { } audio)
             {
                 try
@@ -112,7 +140,8 @@ app.MapGet("/session/{role}", async (HttpContext context, string role) =>
     }
     finally
     {
-        trial.End();
+        if (!receiverReported)
+            trial.End();
         if (sender)
         {
             sessions.TryRemove(invitation, out _);

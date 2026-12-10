@@ -6,10 +6,12 @@
 
 Пользовательская проба запускается через [QUICKSTART.md](QUICKSTART.md). Реализация объединяет захват, DSP и транспорт первой фразы. `src/Client` содержит CLI, команды `record` и `match` работают автономно. `src/Protocol` и `src/Server` ведут одну пробу на пару сокетов, тест Kestrel входит в Microsoft.Testing.Platform. Первый звонок дал `Matched` и отказ по суммарной ширине интервала часов. Для следующей попытки собрать диагностические строки обеих карт, а на B сравнить read age на том же endpoint при локальном воспроизведении и при звонке. Независимый корпус речи, полный бюджет ошибок, реальный Broadcast и двухмашинная приёмка остаются открытыми задачами этапов 4–7.
 
+Для пятисекундного сценария v2 проверить клиенты из распакованного ZIP, локальную пару с реальным WASAPI и тесты Kestrel для v1/v2, тайм-аутов и переноса позднего центра A. Перед полевой пробой владелец обновляет сервер на VPS. В приватном звонке записать активность A, позиции, score, margin, три подокна и отдельный статус часов. Повторить с другой фразой и отключённой передачей A. Полевой допуск требует отдельного прогона на двух ПК.
+
 ```powershell
 dotnet restore DelayMeasure.slnx --locked-mode
 dotnet build DelayMeasure.slnx -c Release --no-restore
-dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 202 --no-ansi --no-progress
+dotnet test --solution DelayMeasure.slnx -c Release --no-build --minimum-expected-tests 218 --no-ansi --no-progress
 dotnet publish src/Client/Client.csproj -c Release -r win-x64 --self-contained true -p:NuGetLockFilePath=packages.win-x64.lock.json -p:RestoreLockedMode=true -o artifacts/client-win-x64
 ```
 

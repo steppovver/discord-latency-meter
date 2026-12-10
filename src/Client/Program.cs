@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using DelayMeasure.Core;
 using DelayMeasure.WindowsAudio;
 using NAudio.CoreAudioApi;
@@ -21,6 +22,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        Console.OutputEncoding = Encoding.ASCII;
         CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
@@ -66,6 +68,11 @@ internal static class Program
         catch (OperationCanceledException)
         {
             Console.Error.WriteLine(cancel.IsCancellationRequested ? "Operation canceled." : "Operation timed out.");
+            return 3;
+        }
+        catch (TimeoutException error)
+        {
+            Console.Error.WriteLine(error.Message);
             return 3;
         }
         catch (COMException error)
@@ -129,7 +136,13 @@ internal static class Program
         foreach (bool distorted in new[] { false, true })
         {
             var (source, receiver) = SyntheticSpeech.Create(distorted);
-            var reference = SpeechMatcher.SelectReference(SpeechMatcher.Resample(source, SyntheticSpeech.SourceRate));
+            var selection = SpeechMatcher.SelectSpeech(SpeechMatcher.Resample(source, SyntheticSpeech.SourceRate));
+            if (selection.Reference is not { } reference)
+            {
+                PrintSelection(selection, 2000);
+                passed = false;
+                continue;
+            }
             var match = SpeechMatcher.Match(Pcm16.Decode(Pcm16.Encode(reference.Samples)),
                 SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate));
             double lag = (match.ReceiverStartSample - reference.StartSample) / 16d;
@@ -146,17 +159,66 @@ internal static class Program
             }
         }
         var (clean, duplicate) = SyntheticSpeech.Create(false, duplicate: true);
-        var duplicateMatch = SpeechMatcher.Match(
-            SpeechMatcher.SelectReference(SpeechMatcher.Resample(clean, SyntheticSpeech.SourceRate)).Samples,
-            SpeechMatcher.Resample(duplicate, SyntheticSpeech.ReceiverRate));
-        bool rejected = duplicateMatch.Status == "Ambiguous";
-        Console.WriteLine($"Synthetic test, repeated clip: {duplicateMatch.Status}, {(rejected ? "PASS" : "FAIL")}.");
+        var repeatSource = SpeechMatcher.SelectSpeech(SpeechMatcher.Resample(clean, SyntheticSpeech.SourceRate));
+        var duplicateMatch = repeatSource.Reference is { } clip
+            ? SpeechMatcher.Match(clip.Samples, SpeechMatcher.Resample(duplicate, SyntheticSpeech.ReceiverRate))
+            : null;
+        bool rejected = duplicateMatch?.Status == "Ambiguous";
+        Console.WriteLine($"Synthetic test, repeated clip: {duplicateMatch?.Status ?? repeatSource.Status}, {(rejected ? "PASS" : "FAIL")}.");
         return passed && rejected ? 0 : 4;
     }
 
-    internal static void PrintMatch(SpeechMatch match) =>
-        Console.WriteLine($"DSP log-band ZNCC v0: {match.Status} | score {match.Score:F2} | margin {match.Margin:F2}" +
+    internal static void PrintSelection(SpeechSelection selection, double recordingMs)
+    {
+        Console.WriteLine($"A capture: {recordingMs:F0} ms of PCM | peak {selection.PeakFullScale:F6} full scale.");
+        if (selection.NoiseFloorRms is { } floor)
+            Console.WriteLine($"A source activity: {selection.AbsoluteActiveMs} ms above band floor | noise floor RMS estimate {floor:F6} " +
+                $"| {selection.ActiveMs} ms active above noise (power > {SpeechMatcher.NoisePowerRatio:F0}x floor) " +
+                $"| longest run {selection.LongestActiveMs} ms.");
+        Console.WriteLine($"A reference checks (1500 ms): band activity >= {SpeechMatcher.MinimumSourceActiveMs} ms, " +
+            $"above noise >= {SpeechMatcher.MinimumAboveNoiseMs} ms, continuous >= {SpeechMatcher.MinimumContinuousMs} ms, " +
+            $"each third >= {SpeechMatcher.MinimumThirdMs} ms and >= {SpeechMatcher.MinimumModulatedBands} modulated bands.");
+        if (selection.Reference is { } clip)
+        {
+            double startMs = 1000d * clip.StartSample / SpeechMatcher.SampleRate;
+            double endMs = 1000d * (clip.StartSample + clip.Samples.Length) / SpeechMatcher.SampleRate;
+            Console.WriteLine($"A reference: [{startMs:F1} .. {endMs:F1}) ms from recording start (offset {startMs:F1} ms) " +
+                $"| active {selection.SelectedActiveMs} ms | longest {selection.SelectedLongestActiveMs} ms " +
+                $"| weakest third {selection.SelectedWeakestThirdMs} ms | minimum modulated bands per third {selection.SelectedMinimumModulatedBands}.");
+            return;
+        }
+        string reason = selection.Status switch
+        {
+            "SourceTooShort" => "Less than 1500 ms of PCM was captured.",
+            "InsufficientSourceActivity" => "No 1500 ms window meets both activity totals. Check the mic and speak after the prompt.",
+            "SourceActivityTooBrief" => $"No candidate has {SpeechMatcher.MinimumContinuousMs} ms of continuous activity.",
+            "FragmentActivityTooSparse" => $"No candidate has {SpeechMatcher.MinimumThirdMs} ms of activity in each third.",
+            "InsufficientSpectralVariation" => "At least one third of every activity-qualified clip lacks enough changing frequency bands.",
+            _ => "No activity-qualified structured clip has continuous WASAPI anchors."
+        };
+        Console.WriteLine($"A reference rejected: {selection.Status}. {reason}");
+    }
+
+    internal static void PrintMatch(SpeechMatch match)
+    {
+        bool evaluated = match.SourceActiveMs.HasValue && match.Status != "InsufficientSourceActivity";
+        Console.WriteLine($"DSP log-band ZNCC v0: {match.Status}" +
+            (evaluated ? $" | score {match.Score:F3} (min {SpeechMatcher.MinimumScore:F2}) " +
+                $"| margin {match.Margin:F3} (min {SpeechMatcher.MinimumMargin:F2}, competitor outside +/-{SpeechMatcher.PeakExclusionMs} ms)" : "") +
             (match.Found ? $" | observed width/spread up to {match.ObservedSpreadMs:F1} ms" : ""));
+        if (match.SourceActiveMs is { } activity)
+            Console.WriteLine($"DSP reference band activity: {activity:F0} ms (min {SpeechMatcher.MinimumSourceActiveMs} ms).");
+        if (match.SubwindowScores is { } scores)
+            Console.WriteLine($"DSP subwindows 1/2/3: {string.Join(" / ", scores.Select(score => $"{score:F3}"))} " +
+                $"(each >= {SpeechMatcher.MinimumScore:F2}).");
+        if (match.SubwindowSpreadMs is { } spread)
+            Console.WriteLine($"DSP subwindow alignment spread: {spread:F0} ms (max {SpeechMatcher.MaximumSpreadMs} ms).");
+        if (match.PeakRadiusMs is { } radius)
+            Console.WriteLine($"DSP peak radius within {SpeechMatcher.PeakDrop:F2} of best score: {radius:F0} ms " +
+                $"(max {SpeechMatcher.PeakExclusionMs} ms, touches search boundary: {match.PeakTouchesBoundary}).");
+        else if (match.PeakTouchesBoundary)
+            Console.WriteLine("DSP peak is at the search boundary. A match needs receiver audio on both sides.");
+    }
 
     internal static void PrintPositions(int source, int receiver) =>
         Console.WriteLine($"Match centers from the start of each recording: A {source / 16d:F1} ms, B {receiver / 16d:F1} ms.");

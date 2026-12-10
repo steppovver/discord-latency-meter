@@ -49,10 +49,11 @@ public static class WasapiProbe
     }
 
     public static AudioRecording Record(ProbeMode mode, string endpointId, TimeSpan duration,
-        ClientClockEpoch clockEpoch, TextWriter output, CancellationToken cancellation, Action? started = null)
+        ClientClockEpoch clockEpoch, TextWriter output, CancellationToken cancellation, Action? started = null,
+        Action? beforeStart = null)
     {
-        var collector = new RecordingCollector(clockEpoch);
-        int status = Capture(mode, endpointId, duration, false, output, cancellation, collector, started);
+        using var collector = new RecordingCollector(clockEpoch);
+        int status = Capture(mode, endpointId, duration, false, output, cancellation, collector, started, beforeStart);
         cancellation.ThrowIfCancellationRequested();
         if (status != 0)
             throw new InvalidOperationException("No usable WASAPI packets. Check the endpoint, microphone permissions and active playback.");
@@ -60,7 +61,8 @@ public static class WasapiProbe
     }
 
     private static int Capture(ProbeMode mode, string endpointId, TimeSpan duration, bool delayCheck,
-        TextWriter output, CancellationToken cancellation, RecordingCollector? collector = null, Action? started = null)
+        TextWriter output, CancellationToken cancellation, RecordingCollector? collector = null, Action? started = null,
+        Action? beforeStart = null)
     {
         using var enumerator = new MMDeviceEnumerator();
         using MMDevice device = enumerator.GetDevice(endpointId);
@@ -95,13 +97,16 @@ public static class WasapiProbe
             $"blockAlignBytes={format.BlockAlign}, channelMask={extensible?.ChannelMask:X}, subtype={extensible?.SubFormat}");
         output.WriteLine($"Buffer: {client.BufferSize} frames | defaultEnginePeriod={client.DefaultDevicePeriod / 10_000d:F3} ms | " +
             $"reportedStreamLatency={client.StreamLatency / 10_000d:F3} ms | QPF={Stopwatch.Frequency} Hz");
-        output.WriteLine($"Listening for up to {duration.TotalSeconds:F0} s. Press Ctrl+C to stop.");
+        output.WriteLine($"Capture window: {duration.TotalSeconds:F0} s. Press Ctrl+C to stop.");
 
+        beforeStart?.Invoke();
+        cancellation.ThrowIfCancellationRequested();
         client.Start();
         try
         {
+            long captureStart = Stopwatch.GetTimestamp();
             started?.Invoke();
-            Drain(capture, device, diagnostics, format, encoding, handles, duration, delayCheck, cancellation, collector);
+            Drain(capture, device, diagnostics, format, encoding, handles, captureStart, duration, delayCheck, cancellation, collector);
             client.Stop();
         }
         catch
@@ -120,10 +125,9 @@ public static class WasapiProbe
     }
 
     private static void Drain(AudioCaptureClient capture, MMDevice device, ProbeDiagnostics diagnostics,
-        WaveFormat format, WaveFormatEncoding encoding, WaitHandle[] handles, TimeSpan duration,
+        WaveFormat format, WaveFormatEncoding encoding, WaitHandle[] handles, long start, TimeSpan duration,
         bool delayCheck, CancellationToken cancellation, RecordingCollector? collector)
     {
-        long start = Stopwatch.GetTimestamp();
         while (!cancellation.IsCancellationRequested)
         {
             TimeSpan remaining = duration - Stopwatch.GetElapsedTime(start);

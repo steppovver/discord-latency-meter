@@ -6,7 +6,8 @@ using DelayMeasure.Core;
 
 namespace DelayMeasure.Protocol;
 
-// All monotonic fields are Int64 nanoseconds in the declared process epoch.
+// Monotonic fields are Int64 nanoseconds in their declared clock epoch.
+// Center is the index on A's original 16 kHz recording grid, including the crop offset.
 public sealed record Message(string Kind, Guid Epoch = default, ulong Seq = 0, long T1 = 0, long T2 = 0,
     long T3 = 0, string? Text = null, ServerTimeProjection? Projection = null, int Center = 0);
 
@@ -14,7 +15,8 @@ public static class Wire
 {
     public const int MetadataLimit = 4096;
     public const int ReferenceBytes = SpeechMatcher.ReferenceSamples * sizeof(short);
-    public const string Subprotocol = "delay-meter.experimental.v1";
+    public const string LegacySubprotocol = "delay-meter.experimental.v1";
+    public const string Subprotocol = "delay-meter.experimental.v2";
     public const string InvitationHeader = "X-DelayMeter-Invitation";
 
     public static string NewSecret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));

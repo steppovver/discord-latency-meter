@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.WebSockets;
 using DelayMeasure.Core;
 using DelayMeasure.Protocol;
@@ -21,6 +22,7 @@ internal static class DiscordTrial
         string endpoint = Program.Endpoint(mode, selector);
         bool sender = mode == ProbeMode.Capture;
         using var socket = new ClientWebSocket();
+        socket.Options.CollectHttpResponseDetails = true;
         socket.Options.SetRequestHeader("Authorization", "Bearer " + access);
         socket.Options.AddSubProtocol(Wire.Subprotocol);
         if (!sender)
@@ -32,9 +34,21 @@ internal static class DiscordTrial
         }
 
         using var session = CancellationTokenSource.CreateLinkedTokenSource(userToken);
-        session.CancelAfter(TimeSpan.FromSeconds(115));
-        await socket.ConnectAsync(new Uri(uri, sender ? "/session/a" : "/session/b"), session.Token);
-        var welcome = await Wire.ReadMessage(socket, session.Token);
+        session.CancelAfter(TimeSpan.FromSeconds(TrialTiming.ClientSeconds));
+        Message welcome;
+        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(session.Token))
+        {
+            handshake.CancelAfter(TimeSpan.FromSeconds(TrialTiming.ExchangeSeconds));
+            try
+            {
+                await socket.ConnectAsync(new Uri(uri, sender ? "/session/a" : "/session/b"), handshake.Token);
+            }
+            catch (WebSocketException) when (socket.HttpStatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UpgradeRequired)
+            {
+                throw new InvalidDataException("This trial requires DelayMeter protocol v2. Update the server and use the same client version on A and B.");
+            }
+            welcome = await Wire.ReadMessage(socket, handshake.Token);
+        }
         if (welcome.Kind != "welcome" || welcome.Epoch == Guid.Empty || (sender && welcome.Text?.Length != 64))
             throw new InvalidDataException("The server did not confirm the session version.");
         if (sender)
@@ -45,22 +59,30 @@ internal static class DiscordTrial
         var clientEpoch = new ClientClockEpoch(Guid.NewGuid());
         using var connection = new TrialConnection(socket, new(welcome.Epoch), clientEpoch);
         var sync = connection.Synchronize(session.Token);
+        var trial = RunTrial();
         try
         {
-            await connection.WarmUp(session.Token);
-            return sender
-                ? await SendReference(connection, endpoint, clientEpoch, session.Token)
-                : await ReceiveReference(connection, endpoint, clientEpoch, session.Token);
+            if (await Task.WhenAny(trial, sync) == sync)
+                await sync;
+            return await trial;
         }
         finally
         {
             await session.CancelAsync();
             socket.Abort();
-            try { await sync; }
-            catch (Exception error) when (error is OperationCanceledException or WebSocketException or IOException or InvalidDataException)
+            try { await Task.WhenAll(trial, sync); }
+            catch (Exception)
             {
-                // In-flight sync is interrupted when this one-shot session closes.
+                // Preserve the outcome above while both tasks finish releasing their resources.
             }
+        }
+
+        async Task<int> RunTrial()
+        {
+            await connection.WarmUp(session.Token);
+            return sender
+                ? await SendReference(connection, endpoint, clientEpoch, session.Token)
+                : await ReceiveReference(connection, endpoint, clientEpoch, session.Token);
         }
     }
 
@@ -72,10 +94,24 @@ internal static class DiscordTrial
         Console.WriteLine("Once the private call is active, press Enter and wait for the 'Speak now' prompt.");
         if (await Task.Run(Console.ReadLine).WaitAsync(token) is null)
             throw new ArgumentException("Press Enter in an interactive console to start the trial on A.");
-        await connection.Send(new("arm"), token);
-        await connection.AwaitStatus("ready", token);
-        var audio = await Capture(ProbeMode.Capture, endpoint, 2, epoch, token,
-            () => Console.WriteLine("Speak now: say one short phrase, about one second long."));
+        AudioRecording audio;
+        using (var startWindow = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            startWindow.CancelAfter(TimeSpan.FromSeconds(TrialTiming.SourceDeadlineSeconds));
+            try
+            {
+                await connection.Send(new("arm"), startWindow.Token);
+                Console.WriteLine("Waiting for B to start recording before the countdown...");
+                await connection.AwaitStatus("ready", startWindow.Token);
+                audio = await Capture(ProbeMode.Capture, endpoint, TrialTiming.SourceSeconds, epoch, startWindow.Token,
+                    () => Console.WriteLine("Speak now: say one natural, non-repeating phrase for 3 to 4 seconds."),
+                    () => Countdown(startWindow.Token));
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException("The capture sequence timed out. Start a new trial when both devices are ready.");
+            }
+        }
         float[]? samples = null;
         SpeechReference? reference = null;
         byte[]? pcm = null;
@@ -84,13 +120,22 @@ internal static class DiscordTrial
             await connection.Send(new("closed"), token);
             samples = SpeechMatcher.Resample(audio.Samples, audio.Timing.SampleRate);
             LocalTimestamp stamp = default;
-            reference = SpeechMatcher.SelectReference(samples, start =>
+            var selection = SpeechMatcher.SelectSpeech(samples.AsSpan(0,
+                Math.Min(samples.Length, TrialTiming.SourceSeconds * SpeechMatcher.SampleRate)), start =>
             {
                 if (!audio.Timing.TryLocate(start, SpeechMatcher.ReferenceSamples, audio.Samples.Length, out var candidate))
                     return false;
                 stamp = candidate;
                 return true;
-            });
+            }, token);
+            reference = selection.Reference;
+            Program.PrintSelection(selection, 1000d * audio.Samples.Length / audio.Timing.SampleRate);
+            if (reference is null)
+            {
+                await connection.Send(new("source-rejected", Text: selection.Status), token);
+                await connection.AwaitStatus("result", token);
+                return 4;
+            }
             await connection.AwaitStatus("closed", token);
             var (projection, status) = await connection.Project(stamp, token);
             Console.WriteLine($"A audio timestamp: {audio.Timing.EndpointName} | QPC {stamp.Nanoseconds} ns.");
@@ -122,21 +167,30 @@ internal static class DiscordTrial
         Console.WriteLine("B is ready. Waiting for A to start the trial...");
         await connection.AwaitStatus("armed", token);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var capture = Capture(ProbeMode.Loopback, endpoint, 9, epoch, token, () => started.TrySetResult());
-        if (await Task.WhenAny(started.Task, capture) == capture)
-            await capture;
-        await connection.Send(new("ready"), token);
-        var audio = await capture;
+        using var recording = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var capture = Capture(ProbeMode.Loopback, endpoint, TrialTiming.ReceiverSeconds, epoch, recording.Token,
+            () => started.TrySetResult());
+        AudioRecording? audio = null;
         byte[]? pcm = null;
         float[]? reference = null, samples = null;
         try
         {
+            if (await Task.WhenAny(started.Task, capture) == capture)
+                audio = await capture;
+            await connection.Send(new("ready"), token);
+            audio ??= await capture;
             await connection.Send(new("closed"), token);
             var (metadata, received) = await connection.AwaitReference(token);
+            if (received is null)
+            {
+                Console.WriteLine($"One-way latency A to B is unknown. A rejected the source: {metadata.Text}. See A for activity diagnostics.");
+                await connection.Send(new("result", Text: "Rejected"), token);
+                return 4;
+            }
             pcm = received;
             reference = Pcm16.Decode(pcm);
             samples = SpeechMatcher.Resample(audio.Samples, audio.Timing.SampleRate);
-            var match = SpeechMatcher.Match(reference, samples);
+            var match = SpeechMatcher.Match(reference, samples, token);
             Program.PrintMatch(match);
             if (match.Found)
             {
@@ -147,19 +201,6 @@ internal static class DiscordTrial
                 Console.WriteLine("One-way latency A to B is unknown. The match was rejected.");
 
             await connection.Send(new("result", Text: match.Found ? "Matched" : "Rejected"), token);
-            // Give A time to receive the outcome before disconnect cancels the shared session.
-            try
-            {
-                for (int i = 0; i < 10; i++)
-                {
-                    await Task.Delay(250, token);
-                    await connection.Send(new("status"), token);
-                }
-            }
-            catch (Exception error) when (error is IOException or WebSocketException)
-            {
-                // A normally closes as soon as it receives the result.
-            }
             return match.Found ? 0 : 4;
         }
         finally
@@ -168,9 +209,16 @@ internal static class DiscordTrial
                 Array.Clear(pcm);
             if (reference is not null)
                 Array.Clear(reference);
-            if (samples is not null && samples != audio.Samples)
+            if (samples is not null && samples != audio?.Samples)
                 Array.Clear(samples);
-            Array.Clear(audio.Samples);
+            await recording.CancelAsync();
+            if (audio is null)
+            {
+                try { audio = await capture; }
+                catch (Exception) { /* Preserve the original outcome. */ }
+            }
+            if (audio is not null)
+                Array.Clear(audio.Samples);
         }
     }
 
@@ -205,7 +253,7 @@ internal static class DiscordTrial
             Console.WriteLine($"One-way latency A to B is unknown. Clock alignment status: {measured} ({diagnostics.Rejection}).");
             return;
         }
-        if (delay.LowerNanoseconds <= 0 || delay.UpperNanoseconds > 3_000_000_000)
+        if (delay.LowerNanoseconds <= 0 || delay.UpperNanoseconds > TrialTiming.MaximumDelaySeconds * 1_000_000_000L)
         {
             Console.WriteLine("One-way latency A to B is unknown. The clock interval must be entirely within (0, 3000] ms.");
             return;
@@ -228,8 +276,20 @@ internal static class DiscordTrial
             $"full width {below + above:F6} ms | server epoch={projection.Estimate.Epoch.Id}.");
     }
 
+    private static void Countdown(CancellationToken token)
+    {
+        Console.WriteLine("Get ready. Speak after the prompt.");
+        for (int seconds = TrialTiming.CountdownSeconds; seconds > 0; seconds--)
+        {
+            token.ThrowIfCancellationRequested();
+            Console.WriteLine(seconds);
+            if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(1)))
+                token.ThrowIfCancellationRequested();
+        }
+    }
+
     private static Task<AudioRecording> Capture(ProbeMode mode, string endpoint, int seconds, ClientClockEpoch epoch,
-        CancellationToken token, Action started) => Task.Factory.StartNew(() =>
-        WasapiProbe.Record(mode, endpoint, TimeSpan.FromSeconds(seconds), epoch, Console.Out, token, started),
+        CancellationToken token, Action started, Action? beforeStart = null) => Task.Factory.StartNew(() =>
+        WasapiProbe.Record(mode, endpoint, TimeSpan.FromSeconds(seconds), epoch, Console.Out, token, started, beforeStart),
         token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }

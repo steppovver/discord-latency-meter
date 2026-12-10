@@ -12,7 +12,7 @@ public sealed class SpeechMatcherTests
         var (source, receiver) = SyntheticSpeech.Create(distorted);
         var reference = SpeechMatcher.SelectReference(SpeechMatcher.Resample(source, SyntheticSpeech.SourceRate));
         var match = SpeechMatcher.Match(Pcm16.Decode(Pcm16.Encode(reference.Samples)),
-            SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate));
+            SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate), TestContext.Current.CancellationToken);
         Assert.True(match.Found, match.ToString());
         double lagMs = (match.ReceiverStartSample - reference.StartSample) / 16d;
         Assert.InRange(lagMs, SyntheticSpeech.ShiftMs - 5, SyntheticSpeech.ShiftMs + 5);
@@ -26,7 +26,8 @@ public sealed class SpeechMatcherTests
     {
         var (source, receiver) = SyntheticSpeech.Create(false, duplicate, receiverSeed);
         var reference = SpeechMatcher.SelectReference(SpeechMatcher.Resample(source, SyntheticSpeech.SourceRate));
-        var match = SpeechMatcher.Match(reference.Samples, SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate));
+        var match = SpeechMatcher.Match(reference.Samples, SpeechMatcher.Resample(receiver, SyntheticSpeech.ReceiverRate),
+            TestContext.Current.CancellationToken);
         Assert.False(match.Found, match.ToString());
         if (duplicate)
             Assert.Equal("Ambiguous", match.Status);
@@ -36,11 +37,12 @@ public sealed class SpeechMatcherTests
     public void RefusesSilenceAndMissingReceiver()
     {
         float[] silence = new float[SpeechMatcher.ReferenceSamples];
-        Assert.Equal("InsufficientSourceActivity", SpeechMatcher.Match(silence, new float[32000]).Status);
-        Assert.Equal("ReceiverTooShort", SpeechMatcher.Match(silence, []).Status);
+        var token = TestContext.Current.CancellationToken;
+        Assert.Equal("InsufficientSourceActivity", SpeechMatcher.Match(silence, new float[32000], token).Status);
+        Assert.Equal("ReceiverTooShort", SpeechMatcher.Match(silence, [], token).Status);
         var (source, _) = SyntheticSpeech.Create(false);
         var reference = SpeechMatcher.SelectReference(SpeechMatcher.Resample(source, SyntheticSpeech.SourceRate));
-        Assert.False(SpeechMatcher.Match(reference.Samples, new float[64000]).Found);
+        Assert.False(SpeechMatcher.Match(reference.Samples, new float[64000], token).Found);
     }
 
     [Fact]

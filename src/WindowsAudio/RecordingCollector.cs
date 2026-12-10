@@ -4,7 +4,7 @@ using NAudio.Wave;
 namespace DelayMeasure.WindowsAudio;
 
 /// <summary>Copies the first two front channels before ReleaseBuffer. One channel is selected for the whole clip.</summary>
-internal sealed class RecordingCollector(ClientClockEpoch clockEpoch)
+internal sealed class RecordingCollector(ClientClockEpoch clockEpoch) : IDisposable
 {
     public ClientClockEpoch ClockEpoch => clockEpoch;
 
@@ -24,7 +24,8 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch)
     {
         if (!WasapiProbe.SupportsPcm(pcmEncoding, waveFormat.BitsPerSample) ||
             waveFormat.BlockAlign != waveFormat.Channels * (waveFormat.BitsPerSample / 8) ||
-            waveFormat.SampleRate is < 8000 or > 384000 || duration.TotalSeconds is <= 0 or > 11)
+            waveFormat.SampleRate is < 8000 or > 384000 ||
+            duration.TotalSeconds is <= 0 or > SpeechMatcher.MaximumRecordingSeconds - 1)
             throw new InvalidOperationException("Unsupported WASAPI format or recording duration.");
         mode = probeMode;
         endpointName = name;
@@ -32,7 +33,7 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch)
         streamEpoch = stream;
         format = waveFormat;
         encoding = pcmEncoding;
-        int capacity = Math.Min(12 * format.SampleRate, (int)Math.Ceiling((duration.TotalSeconds + 0.5) * format.SampleRate));
+        int capacity = (int)Math.Ceiling((duration.TotalSeconds + 0.5) * format.SampleRate);
         channels = Enumerable.Range(0, Math.Min(format.Channels, 2)).Select(_ => new float[capacity]).ToArray();
         energy = new double[channels.Length];
     }
@@ -75,8 +76,12 @@ internal sealed class RecordingCollector(ClientClockEpoch clockEpoch)
             endpointName, endpointId, format.SampleRate, format.Channels, selected, ClockEpoch, streamEpoch,
             packets.ToArray());
         var samples = channels[selected].AsSpan(0, count).ToArray();
+        return new(samples, timing);
+    }
+
+    public void Dispose()
+    {
         foreach (var channel in channels)
             Array.Clear(channel);
-        return new(samples, timing);
     }
 }

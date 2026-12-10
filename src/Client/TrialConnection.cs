@@ -22,7 +22,8 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
             {
                 var t1 = MonotonicClock.ReadClient(clientEpoch);
                 ulong seq = ++sequence;
-                var reply = await Exchange(new("sync", Seq: seq, T1: t1.Nanoseconds), token);
+                using var deadline = ExchangeDeadline(token);
+                var reply = await Exchange(new("sync", Seq: seq, T1: t1.Nanoseconds), deadline.Token);
                 var t4 = MonotonicClock.ReadClient(clientEpoch);
                 if (reply.Kind != "sync" || reply.Epoch != serverEpoch.Id || reply.T1 != t1.Nanoseconds || reply.Seq != seq)
                     throw new InvalidDataException("The server returned an invalid clock synchronization reply.");
@@ -105,7 +106,11 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
     public async Task<Message> Send(Message request, CancellationToken token)
     {
         await io.WaitAsync(token);
-        try { return await Exchange(request, token); }
+        try
+        {
+            using var deadline = ExchangeDeadline(token);
+            return await Exchange(request, deadline.Token);
+        }
         finally { io.Release(); }
     }
 
@@ -114,31 +119,42 @@ internal sealed class TrialConnection(ClientWebSocket socket, ServerClockEpoch s
         await io.WaitAsync(token);
         try
         {
-            if ((await Exchange(offer, token)).Kind != "upload")
+            using var deadline = ExchangeDeadline(token);
+            if ((await Exchange(offer, deadline.Token)).Kind != "upload")
                 throw new InvalidDataException("The server did not authorize the reference clip upload.");
-            await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Binary, true, token);
-            if ((await Wire.ReadMessage(socket, token)).Kind != "stored")
+            await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Binary, true, deadline.Token);
+            if ((await Wire.ReadMessage(socket, deadline.Token)).Kind != "stored")
                 throw new InvalidDataException("The server did not acknowledge the reference clip upload.");
         }
         finally { io.Release(); }
     }
 
-    public async Task<(Message Metadata, byte[] Audio)> AwaitReference(CancellationToken token)
+    public async Task<(Message Metadata, byte[]? Audio)> AwaitReference(CancellationToken token)
     {
         while (true)
         {
             await io.WaitAsync(token);
             try
             {
-                var reply = await Exchange(new("reference"), token);
+                using var deadline = ExchangeDeadline(token);
+                var reply = await Exchange(new("reference"), deadline.Token);
                 if (reply.Kind == "reference" && reply.Epoch == serverEpoch.Id)
-                    return (reply, await Wire.ReadReference(socket, token));
+                    return (reply, await Wire.ReadReference(socket, deadline.Token));
+                if (reply.Kind == "source-rejected" && reply.Epoch == serverEpoch.Id)
+                    return (reply, null);
                 if (reply.Kind != "waiting")
                     throw new InvalidDataException("The server returned an invalid reference clip.");
             }
             finally { io.Release(); }
             await Task.Delay(250, token);
         }
+    }
+
+    private static CancellationTokenSource ExchangeDeadline(CancellationToken token)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(TrialTiming.ExchangeSeconds));
+        return deadline;
     }
 
     public async Task<Message> AwaitStatus(string target, CancellationToken token)

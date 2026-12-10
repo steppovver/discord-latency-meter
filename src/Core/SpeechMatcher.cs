@@ -11,14 +11,32 @@ public sealed record SpeechMatch(string Status, double Score = 0, double Margin 
     int ReceiverStartSample = 0, double ObservedSpreadMs = 0)
 {
     public bool Found => Status == "Matched";
+    public double? SourceActiveMs { get; init; }
+    public double[]? SubwindowScores { get; init; }
+    public double? SubwindowSpreadMs { get; init; }
+    public double? PeakRadiusMs { get; init; }
+    public bool PeakTouchesBoundary { get; init; }
 }
 
 /// <summary>Experimental speech matching on a common 16 kHz grid. Scores are similarities.</summary>
-public static class SpeechMatcher
+public static partial class SpeechMatcher
 {
     public const int SampleRate = 16_000;
     public const int ReferenceSamples = 24_000;
     public const int Hop = 80;
+    public const int MaximumRecordingSeconds = 16;
+    public const int MinimumSourceActiveMs = 600;
+    public const double MinimumScore = 0.65;
+    public const double MinimumMargin = 0.12;
+    public const int MaximumSpreadMs = 15;
+    public const int PeakExclusionMs = 40;
+    public const double PeakDrop = 0.05;
+    private const int SubwindowCount = 3;
+    private const int MinimumActiveFrames = MinimumSourceActiveMs * SampleRate / (1000 * Hop);
+    private const double MinimumBandMean = -16;
+    private const double MinimumBandVariance = 0.25;
+    private const int MinimumBands = 3;
+    private static readonly double ActivityFloor = Math.Log(1e-5);
     private const int Window = 320;
     private const int FftLength = 512;
     private static readonly int[] BandEdgesHz = [250, 370, 550, 820, 1220, 1820, 2700, 4030, 6000];
@@ -29,8 +47,8 @@ public static class SpeechMatcher
     // Outside the recording the kernel sees zero; no samples are inserted inside the clip.
     public static float[] Resample(float[] samples, int nativeRate)
     {
-        if (nativeRate is < 8000 or > 384000 || samples.Length > nativeRate * 12)
-            throw new ArgumentException("Expected 8-384 kHz PCM up to 12 seconds long.");
+        if (nativeRate is < 8000 or > 384000 || samples.Length > nativeRate * MaximumRecordingSeconds)
+            throw new ArgumentException($"Expected 8-384 kHz PCM up to {MaximumRecordingSeconds} seconds long.");
         if (samples.Any(sample => !float.IsFinite(sample)))
             throw new ArgumentException("PCM contains non-finite samples.");
         if (nativeRate == SampleRate)
@@ -94,38 +112,46 @@ public static class SpeechMatcher
         return new(samples.AsSpan(best * Hop, ReferenceSamples).ToArray(), best * Hop);
     }
 
-    public static SpeechMatch Match(float[] reference, float[] receiver)
+    public static SpeechMatch Match(float[] reference, float[] receiver) => Match(reference, receiver, CancellationToken.None);
+
+    public static SpeechMatch Match(float[] reference, float[] receiver, CancellationToken token)
     {
-        if (reference.Length != ReferenceSamples || receiver.Length > 12 * SampleRate)
-            throw new ArgumentException("Expected a 1.5-second reference and up to 12 seconds of receiver PCM at 16 kHz.");
+        if (reference.Length != ReferenceSamples || receiver.Length > MaximumRecordingSeconds * SampleRate)
+            throw new ArgumentException($"Expected a 1.5-second reference and up to {MaximumRecordingSeconds} seconds of receiver PCM at 16 kHz.");
         if (receiver.Length < reference.Length + 2 * Hop)
             return new("ReceiverTooShort");
 
         var x = Spectrum(reference);
-        var y = Spectrum(receiver);
-        int activeFrames = x.Count(frame => frame.Max() > Math.Log(1e-5));
-        if (activeFrames < (SampleRate * 6 / 10) / Hop)
-            return new("InsufficientSourceActivity");
+        int activeFrames = x.Count(frame => frame.Max() > ActivityFloor);
+        var result = new SpeechMatch("InsufficientSourceActivity") { SourceActiveMs = 5 * activeFrames };
+        if (activeFrames < MinimumActiveFrames)
+            return result;
 
+        var y = Spectrum(receiver);
         int last = y.Length - x.Length;
         var scores = new double[last + 1];
         for (int i = 0; i <= last; i++)
+        {
+            token.ThrowIfCancellationRequested();
             scores[i] = Compare(x, y, 0, x.Length, i);
+        }
 
         int peak = Array.IndexOf(scores, scores.Max());
         double score = scores[peak];
-        const int exclusion = 8; // 40 ms
+        const int exclusion = PeakExclusionMs * SampleRate / (1000 * Hop);
         double competitor = scores.Where((_, i) => Math.Abs(i - peak) > exclusion).DefaultIfEmpty(-1).Max();
         double margin = score - competitor;
-        if (score < 0.65)
-            return new("WeakMatch", score, margin);
+        result = result with { Score = score, Margin = margin };
+        if (score < MinimumScore)
+            return result with { Status = "WeakMatch" };
         if (peak == 0 || peak == last)
-            return new("BoundaryPeak", score, margin);
-        if (margin < 0.12)
-            return new("Ambiguous", score, margin);
+            return result with { Status = "BoundaryPeak", PeakTouchesBoundary = true };
+        if (margin < MinimumMargin)
+            return result with { Status = "Ambiguous" };
 
         // Independent local alignment of three disjoint subwindows.
-        var subwindowPeaks = new int[3];
+        var subwindowPeaks = new int[SubwindowCount];
+        var subwindowScores = new double[SubwindowCount];
         for (int i = 0; i < subwindowPeaks.Length; i++)
         {
             int from = i * x.Length / 3;
@@ -141,25 +167,30 @@ public static class SpeechMatcher
                     subwindowPeaks[i] = j;
                 }
             }
-            if (best < 0.65)
-                return new("WeakSubwindow", score, margin);
+            subwindowScores[i] = best;
         }
+        result = result with { SubwindowScores = subwindowScores };
+        if (subwindowScores.Any(local => local < MinimumScore))
+            return result with { Status = "WeakSubwindow" };
         int spread = subwindowPeaks.Append(peak).Max() - subwindowPeaks.Append(peak).Min();
-        if (spread > 3)
-            return new("NonStationary", score, margin);
+        result = result with { SubwindowSpreadMs = 5 * spread };
+        if (result.SubwindowSpreadMs > MaximumSpreadMs)
+            return result with { Status = "NonStationary" };
 
         int left = peak, right = peak;
-        while (left > 0 && scores[left - 1] >= score - 0.05)
+        while (left > 0 && scores[left - 1] >= score - PeakDrop)
             left--;
-        while (right < last && scores[right + 1] >= score - 0.05)
+        while (right < last && scores[right + 1] >= score - PeakDrop)
             right++;
-        if (left == 0 || right == last || Math.Max(peak - left, right - peak) > exclusion)
-            return new("BroadPeak", score, margin);
-        return new("Matched", score, margin, peak * Hop, 5 * Math.Max(0.5,
-            Math.Max(spread, Math.Max(peak - left, right - peak))));
+        int radius = Math.Max(peak - left, right - peak);
+        result = result with { PeakRadiusMs = 5 * radius, PeakTouchesBoundary = left == 0 || right == last };
+        if (result.PeakTouchesBoundary || radius > exclusion)
+            return result with { Status = "BroadPeak" };
+        return result with { Status = "Matched", ReceiverStartSample = peak * Hop,
+            ObservedSpreadMs = 5 * Math.Max(0.5, Math.Max(spread, radius)) };
     }
 
-    private static double[][] Spectrum(float[] signal)
+    private static double[][] Spectrum(ReadOnlySpan<float> signal)
     {
         var result = new double[1 + (signal.Length - Window) / Hop][];
         var fft = new Complex[FftLength];
@@ -199,16 +230,16 @@ public static class SpeechMatcher
                 yy += c * c;
                 xy += a * c;
             }
-            if (sx / count < -16)
+            if (sx / count < MinimumBandMean)
                 continue;
             double vx = xx - sx * sx / count, vy = yy - sy * sy / count;
-            if (vx < count * 0.25)
+            if (vx < count * MinimumBandVariance)
                 continue;
             valid++;
-            if (vy >= count * 0.25)
+            if (vy >= count * MinimumBandVariance)
                 score += (xy - sx * sy / count) / Math.Sqrt(vx * vy);
         }
-        return valid >= 3 ? score / valid : 0;
+        return valid >= MinimumBands ? score / valid : 0;
     }
 
     private static void Transform(Complex[] data)
