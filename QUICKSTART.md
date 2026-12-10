@@ -100,7 +100,7 @@ printf 'Токен для двух клиентов: %s\n' "$DLM_TOKEN"
 
 ## Первый сетевой тест Discord A → B
 
-Для нового ZIP требуется сервер с подпротоколом v2. На обоих ПК используйте сборку из одного архива. Если клиент сообщает `This trial requires DelayMeter protocol v2`, проверьте версию сервера и второго клиента. Владелец VPS должен обновить только сервис `server` из этой ревизии в существующем Compose (команда `docker compose -f deploy/compose.host-proxy.yaml up -d --build server` из `/opt/delay-meter`). Сервер продолжает обслуживать пары старых клиентов по v1.
+Публичный сервер поддерживает подпротокол v2 с ревизии `7e0de9c405ff718fe088c01df45f49644c9c8fab`. На обоих ПК используйте сборку из одного архива. Если клиент сообщает `This trial requires DelayMeter protocol v2`, проверьте адрес сервера и версию второго клиента. Сервер обслуживает пары старых клиентов по v1. Для других развёртываний обновите только сервис `server` командой `docker compose -f deploy/compose.host-proxy.yaml up -d --build server` из каталога установки.
 
 В приватном звонке выберите в Discord физический микрофон A и конечный выход B в **Voice & Video**. Закройте постороннее воспроизведение и локальный мониторинг на B. B может выключить передачу своего микрофона в звонок. Для первой серии используйте прямой маршрут. Если включён Push-to-Talk, удерживайте кнопку до и после фразы. [Настройки голоса Discord](https://support.discord.com/hc/en-us/articles/360045138471-Discord-Voice-and-Video-Troubleshooting-Guide)
 
@@ -111,19 +111,19 @@ curl.exe --fail --show-error --max-time 15 https://delaymeter.steppovver.site/he
 $env:DLM_SERVER = 'wss://delaymeter.steppovver.site'
 ```
 
-Владелец с SSH-доступом может загрузить токен прямо в окружение текущего PowerShell. Команда не выводит токен на экран и не подставляет его в историю команд.
+После ротации 10 декабря 2026 года загрузите актуальный токен на обоих ПК, даже если `DLM_TOKEN` уже задан в открытом окне. Владелец с SSH-доступом может загрузить его прямо в окружение текущего PowerShell. Команда не выводит токен на экран и не подставляет его в историю команд.
 
 ```powershell
-$token = ssh -o BatchMode=yes -o ConnectTimeout=10 root@79.141.174.15 "sed -n 's/^DLM_TOKEN=//p' /opt/delay-meter/.env"
-if ($LASTEXITCODE -ne 0 -or $token -cnotmatch '^[0-9a-f]{64}$') {
+$token = @(ssh -o BatchMode=yes -o ConnectTimeout=10 root@79.141.174.15 "sed -n 's/^DLM_TOKEN=//p' /opt/delay-meter/.env")
+if ($LASTEXITCODE -ne 0 -or $token.Count -ne 1 -or $token[0] -cnotmatch '^[0-9a-f]{64}$') {
     Remove-Variable token
     throw 'Could not load the DelayMeter access token.'
 }
-$env:DLM_TOKEN = $token
+$env:DLM_TOKEN = $token[0]
 Remove-Variable token
 ```
 
-Если у второго ПК нет SSH-доступа, передайте токен участнику через приватный канал или менеджер секретов. Получатель вводит его скрыто:
+Если у второго ПК нет SSH-доступа, выдайте ему актуальный токен через защищённую запись в менеджере секретов. Получатель вводит его скрыто:
 
 ```powershell
 $secret = Read-Host 'Токен доступа с VPS' -AsSecureString
