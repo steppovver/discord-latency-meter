@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using DelayMeasure.Core;
 
 namespace DelayMeasure.Protocol;
@@ -44,7 +45,8 @@ public sealed record LabSource(CaptureReport Capture, SourceActivity? Activity, 
 
 public sealed record LabDsp(string Status, double? Score = null, double? Margin = null,
     double[]? SubwindowScores = null, double? SubwindowSpreadMs = null, double? ObservedSpreadMs = null,
-    double? PeakRadiusMs = null, bool? PeakTouchesBoundary = null, int? ReceiverStartSample16kHz = null);
+    double? PeakRadiusMs = null, bool? PeakTouchesBoundary = null, int? ReceiverStartSample16kHz = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SpeechAlignment? Alignment = null);
 
 public sealed record LabFault(string Code, int? HResult = null);
 

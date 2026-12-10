@@ -228,7 +228,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             if (current.B.Fault is null)
             {
                 current.Outcome = LabOutcome.Evaluate(current.A, current.B);
-                if (play is not null && reference is not null && current.Outcome.DspStatus != "Matched")
+                if (play is not null && reference is not null &&
+                    current.Outcome.DspStatus is not ("Matched" or "NonStationary"))
                     current.Warnings.Add("A captured usable speech but B did not match it. Discord echo cancellation or voice gating may suppress playback. Check the route and try Manual.");
                 if (current.B.Capture is { } bCapture)
                     AddCaptureWarnings("B", bCapture, current.Warnings);
@@ -336,7 +337,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 bool scored = match.SourceActiveMs.HasValue && match.Status != "InsufficientSourceActivity";
                 dsp = new(match.Status, scored ? match.Score : null, scored ? match.Margin : null, match.SubwindowScores,
                     match.SubwindowSpreadMs, match.Found ? match.ObservedSpreadMs : null, match.PeakRadiusMs,
-                    match.PeakTouchesBoundary, match.Found ? match.ReceiverStartSample : null);
+                    match.PeakTouchesBoundary, match.Found ? match.ReceiverStartSample : null, match.Alignment);
                 if (match.Found && received.Timing.TryLocate(match.ReceiverStartSample, SpeechMatcher.ReferenceSamples,
                     received.Samples.Length, out var stamp))
                     marker = stamp;

@@ -121,6 +121,50 @@ public sealed class LabTests
     }
 
     [Fact]
+    public async Task NonStationaryAlignmentSurvivesLabRelayAndDoesNotProduceMarker()
+    {
+        await using var test = await LocalLab.Start();
+        var (reference, receiver) = AlignmentDiagnosticsTests.Create("envelope only");
+        var source = new float[32_000];
+        reference.CopyTo(source, 1_600);
+        var a = new SyntheticAudio(16_000, _ => source, TimeSpan.FromSeconds(2.4));
+        var b = new SyntheticAudio(16_000, _ => receiver, TimeSpan.FromSeconds(3.7));
+        var output = new PairingOutput();
+        var agent = test.Run(b, output).Receiver("b-test", test.Token);
+        string code = await output.Code.Task.WaitAsync(test.Token);
+        Assert.Equal(0, await test.Run(a, TextWriter.Null).Sender(code, "a-test",
+            new("manual", 1, test.Root, 500, null, null), null, test.Token));
+        Assert.Equal(0, await agent);
+
+        using var report = test.Results();
+        var trial = report.RootElement.GetProperty("trials")[0];
+        var receiverReport = trial.GetProperty("b");
+        var dsp = receiverReport.GetProperty("dsp");
+        Assert.Equal("NonStationary", dsp.GetProperty("status").GetString());
+        Assert.Equal(35, dsp.GetProperty("subwindowSpreadMs").GetInt32());
+        var alignment = dsp.GetProperty("alignment");
+        Assert.True(alignment.GetProperty("globalOffsetMs").GetInt32() > 0);
+        Assert.All(alignment.GetProperty("subwindows").EnumerateArray(), window =>
+        {
+            Assert.True(window.GetProperty("best").GetProperty("score").GetDouble() > 0.94);
+            Assert.True(window.TryGetProperty("secondPeak", out _));
+            Assert.True(window.TryGetProperty("peakSeparation", out _));
+            Assert.Equal(9, window.GetProperty("searchScores").GetArrayLength());
+        });
+        Assert.Equal(JsonValueKind.Null, dsp.GetProperty("receiverStartSample16kHz").ValueKind);
+        var clock = receiverReport.GetProperty("clock");
+        Assert.Equal(JsonValueKind.Null, clock.GetProperty("marker").ValueKind);
+        Assert.Equal(JsonValueKind.Null, clock.GetProperty("projection").ValueKind);
+        Assert.Equal(JsonValueKind.Null, trial.GetProperty("outcome").GetProperty("acceptedDelay").ValueKind);
+
+        string summary = File.ReadAllText(Directory.GetFiles(test.Root, "summary.md", SearchOption.AllDirectories).Single());
+        Assert.Contains("NonStationary, global offset", summary);
+        Assert.Contains("Third 3, reference center", summary);
+        Assert.Contains("second peak", summary);
+        Assert.Contains("Search scores", summary);
+    }
+
+    [Fact]
     public async Task ClockUncertainFromPairedReceiverIsDiagnosticAndSeriesContinues()
     {
         await using var test = await LocalLab.Start();

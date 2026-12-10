@@ -133,6 +133,32 @@ internal sealed class LabReport(int requested, string mode, int pauseMs, string?
         Distribution("Score", Trials.Select(t => (decimal?)t.B?.Dsp?.Score));
         Distribution("Margin", Trials.Select(t => (decimal?)t.B?.Dsp?.Margin));
         Distribution("Subwindow alignment spread (ms)", Trials.Select(t => (decimal?)t.B?.Dsp?.SubwindowSpreadMs));
+        if (Trials.Any(t => t.B?.Dsp?.Alignment is not null))
+        {
+            output.AppendLine("\nOffsets (ms) are candidate positions of the cropped A reference origin on B's PCM grid, measured from the start of B's capture. Reference centers are relative to the cropped A reference. Scores and peak separation are ZNCC similarities.");
+            foreach (var t in Trials)
+            {
+                if (t.B?.Dsp is not { Alignment: { } alignment } dsp)
+                    continue;
+                string spread = dsp.SubwindowSpreadMs is { } ms ? $", spread {F((decimal)ms)} ms" : "";
+                output.AppendLine($"- #{t.Number} `{t.TrialId}` {dsp.Status}, global offset {alignment.GlobalOffsetMs} ms{spread}");
+                if (alignment.Subwindows is not { } subwindows)
+                    continue;
+                for (int i = 0; i < subwindows.Length; i++)
+                {
+                    var window = subwindows[i];
+                    string second = window.SecondPeak is { } p && window.PeakSeparation is { } separation
+                        ? $"{p.OffsetMs} ms (score {F((decimal)p.Score)}), separation {F((decimal)separation)}"
+                        : "unavailable";
+                    string edge = window.BestAtSearchEdge ? ", best at search edge" : "";
+                    output.AppendLine($"  - Third {i + 1}, reference center {F((decimal)window.ReferenceCenterMs)} ms, " +
+                        $"best {window.Best.OffsetMs} ms (score {F((decimal)window.Best.Score)}), " +
+                        $"delta {window.DeltaFromGlobalMs} ms, second peak {second}{edge}.");
+                    output.AppendLine($"    Search scores from {window.SearchStartOffsetMs} ms in {window.SearchStepMs} ms steps: " +
+                        string.Join(", ", window.SearchScores.Select(s => F((decimal)s))));
+                }
+            }
+        }
 
         output.AppendLine("\n## Accepted A to B intervals (ms)\n");
         foreach (var t in Trials.Where(t => t.Outcome?.AcceptedDelay is not null))

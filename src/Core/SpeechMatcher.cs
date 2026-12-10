@@ -14,8 +14,22 @@ public sealed record SpeechMatch(string Status, double Score = 0, double Margin 
     public double? SourceActiveMs { get; init; }
     public double[]? SubwindowScores { get; init; }
     public double? SubwindowSpreadMs { get; init; }
+    public SpeechAlignment? Alignment { get; init; }
     public double? PeakRadiusMs { get; init; }
     public bool PeakTouchesBoundary { get; init; }
+}
+
+// Offsets are relative to the start of B's captured PCM on the 16 kHz DSP grid,
+// for A's cropped reference with its origin at sample zero.
+public sealed record SpeechAlignment(int GlobalOffsetMs, SubwindowAlignment[]? Subwindows = null);
+
+public sealed record AlignmentCandidate(int OffsetMs, double Score);
+
+public sealed record SubwindowAlignment(double ReferenceCenterMs, int DeltaFromGlobalMs,
+    AlignmentCandidate Best, AlignmentCandidate? SecondPeak, bool BestAtSearchEdge, double[] SearchScores,
+    int SearchStartOffsetMs, int SearchStepMs)
+{
+    public double? PeakSeparation => SecondPeak is { } second ? Best.Score - second.Score : null;
 }
 
 /// <summary>Experimental speech matching on a common 16 kHz grid. Scores are similarities.</summary>
@@ -32,6 +46,7 @@ public static partial class SpeechMatcher
     public const int PeakExclusionMs = 40;
     public const double PeakDrop = 0.05;
     private const int SubwindowCount = 3;
+    private const int LocalSearchRadiusHops = 20 / HopMs;
     private const int MinimumActiveFrames = MinimumSourceActiveMs * SampleRate / (1000 * Hop);
     private const double MinimumBandMean = -16;
     private const double MinimumBandVariance = 0.25;
@@ -123,7 +138,7 @@ public static partial class SpeechMatcher
 
         var x = Spectrum(reference);
         int activeFrames = x.Count(frame => frame.Max() > ActivityFloor);
-        var result = new SpeechMatch("InsufficientSourceActivity") { SourceActiveMs = 5 * activeFrames };
+        var result = new SpeechMatch("InsufficientSourceActivity") { SourceActiveMs = HopMs * activeFrames };
         if (activeFrames < MinimumActiveFrames)
             return result;
 
@@ -141,7 +156,7 @@ public static partial class SpeechMatcher
         const int exclusion = PeakExclusionMs * SampleRate / (1000 * Hop);
         double competitor = scores.Where((_, i) => Math.Abs(i - peak) > exclusion).DefaultIfEmpty(-1).Max();
         double margin = score - competitor;
-        result = result with { Score = score, Margin = margin };
+        result = result with { Score = score, Margin = margin, Alignment = new(peak * HopMs) };
         if (score < MinimumScore)
             return result with { Status = "WeakMatch" };
         if (peak == 0 || peak == last)
@@ -149,32 +164,24 @@ public static partial class SpeechMatcher
         if (margin < MinimumMargin)
             return result with { Status = "Ambiguous" };
 
-        // Independent local alignment of three disjoint subwindows.
-        var subwindowPeaks = new int[SubwindowCount];
+        // The shifted index is i + shift in every third, so shift is always the
+        // implied start of the entire reference on B, even for the last third.
+        var subwindows = new SubwindowAlignment[SubwindowCount];
         var subwindowScores = new double[SubwindowCount];
-        for (int i = 0; i < subwindowPeaks.Length; i++)
+        for (int i = 0; i < subwindows.Length; i++)
         {
-            int from = i * x.Length / 3;
-            int to = (i + 1) * x.Length / 3;
-            int first = Math.Max(0, peak - 4), end = Math.Min(last, peak + 4);
-            double best = double.NegativeInfinity;
-            for (int j = first; j <= end; j++)
-            {
-                double local = Compare(x, y, from, to, j);
-                if (local > best)
-                {
-                    best = local;
-                    subwindowPeaks[i] = j;
-                }
-            }
-            subwindowScores[i] = best;
+            int from = i * x.Length / SubwindowCount;
+            int to = (i + 1) * x.Length / SubwindowCount;
+            subwindows[i] = DescribeSubwindow(x, y, from, to, peak, last);
+            subwindowScores[i] = subwindows[i].Best.Score;
         }
-        result = result with { SubwindowScores = subwindowScores };
+        var offsets = subwindows.Select(window => window.Best.OffsetMs).Append(peak * HopMs);
+        int spreadMs = offsets.Max() - offsets.Min();
+        result = result with { SubwindowScores = subwindowScores, SubwindowSpreadMs = spreadMs,
+            Alignment = new(peak * HopMs, subwindows) };
         if (subwindowScores.Any(local => local < MinimumScore))
             return result with { Status = "WeakSubwindow" };
-        int spread = subwindowPeaks.Append(peak).Max() - subwindowPeaks.Append(peak).Min();
-        result = result with { SubwindowSpreadMs = 5 * spread };
-        if (result.SubwindowSpreadMs > MaximumSpreadMs)
+        if (spreadMs > MaximumSpreadMs)
             return result with { Status = "NonStationary" };
 
         int left = peak, right = peak;
@@ -183,11 +190,42 @@ public static partial class SpeechMatcher
         while (right < last && scores[right + 1] >= score - PeakDrop)
             right++;
         int radius = Math.Max(peak - left, right - peak);
-        result = result with { PeakRadiusMs = 5 * radius, PeakTouchesBoundary = left == 0 || right == last };
+        result = result with { PeakRadiusMs = HopMs * radius, PeakTouchesBoundary = left == 0 || right == last };
         if (result.PeakTouchesBoundary || radius > exclusion)
             return result with { Status = "BroadPeak" };
         return result with { Status = "Matched", ReceiverStartSample = peak * Hop,
-            ObservedSpreadMs = 5 * Math.Max(0.5, Math.Max(spread, radius)) };
+            ObservedSpreadMs = Math.Max(HopMs / 2d, Math.Max(spreadMs, HopMs * radius)) };
+    }
+
+    private static SubwindowAlignment DescribeSubwindow(double[][] x, double[][] y, int from, int to, int peak, int last)
+    {
+        int first = Math.Max(0, peak - LocalSearchRadiusHops);
+        int end = Math.Min(last, peak + LocalSearchRadiusHops);
+        var scores = new double[end - first + 1];
+        for (int j = 0; j < scores.Length; j++)
+            scores[j] = Compare(x, y, from, to, first + j);
+        int best = Array.IndexOf(scores, scores.Max());
+
+        // Count a flat top once. A one-sided maximum at the edge is a candidate
+        // whose continuation is unknown. Keep the curve so shoulders are visible.
+        AlignmentCandidate? second = null;
+        int start = 0;
+        while (start < scores.Length)
+        {
+            int finish = start;
+            while (finish + 1 < scores.Length && scores[finish + 1] == scores[start])
+                finish++;
+            if (start != best && (start == 0 || scores[start] > scores[start - 1]) &&
+                (finish == scores.Length - 1 || scores[finish] > scores[finish + 1]) &&
+                (second is null || scores[start] > second.Score))
+                second = new((first + start) * HopMs, scores[start]);
+            start = finish + 1;
+        }
+
+        int bestShift = first + best;
+        double centerMs = ((from + to - 1) * Hop / 2d + (Window - 1) / 2d) * 1000 / SampleRate;
+        return new(centerMs, (bestShift - peak) * HopMs, new(bestShift * HopMs, scores[best]), second,
+            best == 0 || scores[^1] == scores[best], scores, first * HopMs, HopMs);
     }
 
     private static double[][] Spectrum(ReadOnlySpan<float> signal)
