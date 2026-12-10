@@ -48,6 +48,21 @@ internal static class LabPresentation
         else if (outcome.DspStatus == "Matched")
             output.WriteLine($"{prefix} DSP нашёл совпадение, оценка задержки недоступна ({outcome.ClockStatus}).");
         else
-            output.WriteLine($"{prefix} DSP не подтвердил совпадение ({outcome.Rejection ?? outcome.DspStatus}).");
+        {
+            string code = outcome.Rejection ?? outcome.DspStatus;
+            string reason = code switch
+            {
+                "InsufficientSourceActivity" => "Микрофон передал слишком тихий сигнал или слишком мало речи. Проверьте вход и говорите 3–4 секунды.",
+                "SourceTooShort" => "Запись с микрофона слишком короткая для речевого эталона.",
+                "SourceActivityTooBrief" or "FragmentActivityTooSparse" => "В записи слишком мало непрерывной речи. Произнесите несколько предложений без длинных пауз.",
+                "InsufficientSpectralVariation" => "В записи мало различимых звуков речи. Попробуйте другую фразу.",
+                "NoContinuousSourceTimestamps" => "В метках аудиокадров микрофона обнаружен разрыв.",
+                "NoReceiverAudio" or "ReceiverTooShort" => "На выбранном выходе недостаточно звука. Проверьте, где слышен Discord.",
+                "NonStationary" => "Части фразы совпали с разными смещениями. Одну задержку для этой попытки определить нельзя.",
+                "Ambiguous" => "Найдено несколько похожих совпадений. Попробуйте другую фразу.",
+                _ => "Не удалось уверенно сопоставить фразу с записью выхода Discord."
+            };
+            output.WriteLine($"{prefix} {reason} ({code})");
+        }
     }
 }

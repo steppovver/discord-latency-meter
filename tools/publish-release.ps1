@@ -39,7 +39,7 @@ if ($VerifyPublic) {
         $env:LOCALAPPDATA = $profile.FullName
         $connected = $false
         for ($attempt = 0; $attempt -lt 3 -and -not $connected; $attempt++) {
-            $output = @('0', '5', '0') | & $exe
+            $output = @('5', '0') | & $exe
             $connected = $LASTEXITCODE -eq 0 -and
                 ($output -join [Environment]::NewLine).Contains('Подключение к серверу работает.')
         }

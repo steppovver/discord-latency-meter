@@ -28,13 +28,14 @@ internal static class LabCli
         var store = SettingsStore.Local();
         var settings = store.Load();
         RequireRole(device, settings, "a");
-        var saved = settings.A;
         var values = options.Values;
-        string mode = values.GetValueOrDefault("--mode", device is null ? saved?.Mode ?? "manual" : "manual");
+        string mode = values.GetValueOrDefault("--mode",
+            device is null ? settings.LastSenderMode ?? settings.A?.Mode ?? "manual" : "manual");
         if (mode is not ("manual" or "playback"))
             throw new ArgumentException("Lab mode must be manual or playback.");
 
         bool playback = mode == "playback";
+        var saved = settings.SenderFor(mode) ?? (settings.LastSenderMode is null ? settings.A : null);
         if (!playback && (values.ContainsKey("--wav") || values.ContainsKey("--output") || values.ContainsKey("--volume")))
             throw new ArgumentException("Playback options apply only in playback mode.");
         string? path = playback ? values.GetValueOrDefault("--wav") ?? saved?.Wave?.Path : null;

@@ -16,16 +16,17 @@ internal static class SetupCli
         var settings = old with { Role = role, Server = server };
         if (role == "a")
         {
-            var microphone = Device("A microphone", ProbeMode.Capture, old.A?.Microphone);
-            string mode = Choice("Lab mode", old.A?.Mode ?? "playback", "manual", "playback");
-            int rounds = Number("Number of attempts", old.A?.Rounds ?? 3, 1, LabProtocol.MaximumRounds);
-            int pause = Number("Pause between attempts (ms)", old.A?.PauseMs ?? 1500, 500, 10000);
-            var output = mode == "playback" ? Device("A playback output", ProbeMode.Loopback, old.A?.Output) : null;
-            int volume = mode == "playback" ? Number("Digital volume percent", old.A?.Volume ?? LabPlayback.DefaultVolumePercent,
+            string mode = Choice("Lab mode", old.LastSenderMode ?? old.A?.Mode ?? "manual", "manual", "playback");
+            var previous = old.SenderFor(mode);
+            var microphone = Device("A microphone", ProbeMode.Capture, previous?.Microphone);
+            int rounds = Number("Number of attempts", previous?.Rounds ?? 3, 1, LabProtocol.MaximumRounds);
+            int pause = Number("Pause between attempts (ms)", previous?.PauseMs ?? 1500, 500, 10000);
+            var output = mode == "playback" ? Device("A playback output", ProbeMode.Loopback, previous?.Output) : null;
+            int volume = mode == "playback" ? Number("Digital volume percent", previous?.Volume ?? LabPlayback.DefaultVolumePercent,
                 1, LabPlayback.MaximumVolumePercent) : LabPlayback.DefaultVolumePercent;
             await ConfigureToken(store, role, token);
-            var wave = mode == "playback" ? await SetupAudio.Configure(store, token) : old.A?.Wave;
-            settings = settings with { A = new(microphone, output, mode, volume, rounds, pause, wave) };
+            var wave = mode == "playback" ? await SetupAudio.Configure(store, token) : null;
+            settings = settings.WithSender(new(microphone, output, mode, volume, rounds, pause, wave));
         }
         else
         {
@@ -52,8 +53,11 @@ internal static class SetupCli
                 foreach (string variable in new[] { "DLM_SERVER", "DLM_TOKEN", "DLM_LAB_CODE" })
                     if (Environment.GetEnvironmentVariable(variable) is not null)
                         Console.WriteLine($"{variable} environment override is set.");
-                if (settings.A is { } a)
+                Console.WriteLine($"A last mode: {settings.LastSenderMode ?? settings.A?.Mode ?? "unset"}");
+                foreach (string mode in new[] { "manual", "playback" })
                 {
+                    if (settings.SenderFor(mode) is not { } a)
+                        continue;
                     PrintEndpoint("A microphone", a.Microphone);
                     PrintEndpoint("A output", a.Output);
                     Console.WriteLine($"A lab: {a.Mode}, {a.Rounds} attempts, {a.PauseMs} ms pause, playback volume {a.Volume}%");

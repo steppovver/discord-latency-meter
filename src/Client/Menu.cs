@@ -13,7 +13,6 @@ internal static class Menu
         Console.WriteLine("║        DISCORD LATENCY METER         ║");
         Console.WriteLine("╚══════════════════════════════════════╝");
 
-        bool first = true;
         while (true)
         {
             using var cancel = new CancellationTokenSource();
@@ -21,16 +20,9 @@ internal static class Menu
             Console.CancelKeyPress += handler;
             try
             {
-                if (first)
-                {
-                    first = false;
-                    var initial = store.Load();
-                    if (initial.Role is null)
-                        await Configure(store, initial, cancel.Token);
-                }
                 Console.WriteLine();
-                Console.WriteLine("1. Начать измерение");
-                Console.WriteLine("2. Ожидать измерение");
+                Console.WriteLine("1. Измерить задержку моего голоса");
+                Console.WriteLine("2. Измерить задержку собеседника");
                 Console.WriteLine("3. Последние результаты");
                 Console.WriteLine("4. Настройки");
                 Console.WriteLine("5. Проверить подключение");
@@ -90,64 +82,96 @@ internal static class Menu
 
     private static async Task Configure(SettingsStore store, LabSettings settings, CancellationToken token)
     {
-        string choice = SetupCli.Choice("Настройка: 1 — A (отправитель), 2 — B (получатель), 0 — назад",
-            settings.Role == "b" ? "2" : "1", "1", "2", "0");
-        if (choice != "0")
-            await ConfigureRole(store, settings, choice == "1", change: settings.Role is not null, token);
+        Console.WriteLine("1. Микрофон для живого голоса");
+        Console.WriteLine("2. Устройства и WAV для тестовой записи");
+        Console.WriteLine("3. Выход Discord для захвата голоса собеседника");
+        switch (SetupCli.Choice("Пункт настроек (0 — назад)", "0", "0", "1", "2", "3"))
+        {
+            case "1":
+                store.Save(settings.WithSender(ConfigureManual(settings, change: true)));
+                break;
+            case "2":
+                store.Save(settings.WithSender(await ConfigurePlayback(store, settings, change: true, token)));
+                break;
+            case "3":
+                store.Save(settings with { Role = "b", B = Device(ReceiverDevice, ProbeMode.Loopback, settings.B) });
+                break;
+            default:
+                return;
+        }
+        Console.WriteLine("Настройки сохранены для этого пользователя Windows.");
     }
 
-    private static async Task<LabSettings> ConfigureRole(SettingsStore store, LabSettings settings, bool sender,
+    private const string ReceiverDevice = "Выберите устройство, в котором слышите Discord (WASAPI loopback).";
+
+    private static readonly string[] KnownVirtualNames = ["CABLE", "VB-Audio", "VoiceMeeter", "NVIDIA Broadcast", "Virtual"];
+
+    internal static SenderSettings SelectManual(LabSettings settings, IReadOnlyList<AudioEndpoint> devices, bool change,
+        Func<IReadOnlyList<AudioEndpoint>, SavedEndpoint?, SavedEndpoint> pick)
+    {
+        var microphones = devices.Where(device => !KnownVirtualNames.Any(name =>
+            device.Name.Contains(name, StringComparison.OrdinalIgnoreCase))).ToArray();
+        var saved = settings.SenderFor("manual");
+        if (!change && settings.ManualA is { } manual && microphones.Any(d => d.Id == manual.Microphone.Id))
+            return manual;
+        if (microphones.Length == 0)
+            throw new InvalidOperationException("Подключите или включите физический микрофон в Windows.");
+        var mic = pick(microphones, saved?.Microphone);
+        return new(mic, null, "manual", LabPlayback.DefaultVolumePercent, saved?.Rounds ?? 3, saved?.PauseMs ?? 1500, null);
+    }
+
+    private static SenderSettings ConfigureManual(LabSettings settings, bool change) =>
+        SelectManual(settings, WasapiProbe.List(ProbeMode.Capture), change, (devices, previous) =>
+            Device("Выберите физический микрофон, через который вы говорите в Discord.", devices, previous));
+
+    private static async Task<SenderSettings> ConfigurePlayback(SettingsStore store, LabSettings settings,
         bool change, CancellationToken token)
     {
-        if (sender)
+        var a = settings.SenderFor("playback");
+        var mic = Pick("Микрофон Discord на A (CABLE Output)", ProbeMode.Capture, a?.Microphone);
+        var output = Pick("Выход для тестовой фразы (CABLE Input)", ProbeMode.Loopback, a?.Output);
+        SavedWave? wave = null;
+        string path = a?.Wave?.Path ?? store.WavePath;
+        if (File.Exists(path))
         {
-            var a = settings.A;
-            var mic = Pick("Микрофон Discord на A (CABLE Output)", ProbeMode.Capture, a?.Microphone, "CABLE Output");
-            var output = Pick("Выход для тестовой фразы (CABLE Input)", ProbeMode.Loopback, a?.Output, "CABLE Input");
-            SavedWave? wave = null;
-            string path = a?.Wave?.Path ?? store.WavePath;
-            if (File.Exists(path))
+            try
             {
-                try
+                var existing = SetupAudio.Validate(path, token);
+                if (a?.Wave is null || existing.Sha256 == a.Wave.Sha256)
                 {
-                    var existing = SetupAudio.Validate(path, token);
-                    if (a?.Wave is null || existing.Sha256 == a.Wave.Sha256)
-                    {
-                        wave = existing;
-                        Console.WriteLine("Используется сохранённая тестовая фраза.");
-                    }
+                    wave = existing;
+                    Console.WriteLine("Используется сохранённая тестовая фраза.");
                 }
-                catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException) { }
             }
-            if (change && wave is not null &&
-                SetupCli.Choice("Тестовая фраза: 1 — оставить, 2 — заменить", "1", "1", "2") == "2")
-                wave = null;
-            wave ??= await SetupAudio.Configure(store, token, russian: true);
-            int rounds = a?.Rounds ?? 3;
-            int volume = a?.Volume ?? LabPlayback.DefaultVolumePercent;
-            if (change)
-            {
-                rounds = Number("Число попыток", rounds, 1, LabProtocol.MaximumRounds);
-                volume = Number("Громкость, %", volume, 1, LabPlayback.MaximumVolumePercent);
-            }
-            settings = settings with { Role = "a", A = new(mic, output, "playback", volume, rounds, a?.PauseMs ?? 1500, wave) };
+            catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException) { }
         }
-        else
+        if (change && wave is not null &&
+            SetupCli.Choice("Тестовая фраза: 1 — оставить, 2 — заменить", "1", "1", "2") == "2")
+            wave = null;
+        wave ??= await SetupAudio.Configure(store, token, russian: true);
+        int rounds = a?.Rounds ?? 3;
+        int volume = a?.Volume ?? LabPlayback.DefaultVolumePercent;
+        if (change)
         {
-            settings = settings with { Role = "b", B = Pick("Выход Discord на B (WASAPI loopback)", ProbeMode.Loopback, settings.B) };
+            rounds = Number("Число попыток", rounds, 1, LabProtocol.MaximumRounds);
+            volume = Number("Громкость, %", volume, 1, LabPlayback.MaximumVolumePercent);
         }
-        store.Save(settings);
-        Console.WriteLine("Настройки сохранены для этого пользователя Windows.");
-        return settings;
+        return new(mic, output, "playback", volume, rounds, a?.PauseMs ?? 1500, wave);
 
-        SavedEndpoint Pick(string label, ProbeMode mode, SavedEndpoint? previous, string? preferred = null) =>
-            !change && previous is not null && WasapiProbe.List(mode).Any(d => d.Id == previous.Id) ? previous :
-                Device(label, mode, previous, preferred);
+        SavedEndpoint Pick(string label, ProbeMode mode, SavedEndpoint? previous)
+        {
+            var devices = CableDevices(mode);
+            if (devices.Length == 0)
+                throw new InvalidOperationException("Для тестовой записи нужны CABLE Input и CABLE Output. Выберите живой голос для обычного микрофона.");
+            return !change && devices.Any(d => d.Id == previous?.Id) ? previous! : Device(label, devices, previous);
+        }
     }
 
-    internal static SavedEndpoint Device(string label, ProbeMode mode, SavedEndpoint? previous = null, string? preferred = null)
+    internal static SavedEndpoint Device(string label, ProbeMode mode, SavedEndpoint? previous = null) =>
+        Device(label, WasapiProbe.List(mode), previous);
+
+    private static SavedEndpoint Device(string label, IReadOnlyList<AudioEndpoint> devices, SavedEndpoint? previous)
     {
-        var devices = WasapiProbe.List(mode);
         if (devices.Count == 0)
             throw new InvalidOperationException("Подключите или включите нужное устройство в Windows.");
         Console.WriteLine(label);
@@ -156,8 +180,7 @@ internal static class Menu
         {
             var device = devices[i];
             Console.WriteLine($"  {i + 1}. {device.Name}");
-            if (device.Id == previous?.Id || previous is null &&
-                preferred is not null && device.Name.Contains(preferred, StringComparison.OrdinalIgnoreCase))
+            if (device.Id == previous?.Id)
                 fallback = i + 1;
         }
         var selected = devices[Number("Номер устройства", fallback, 1, devices.Count) - 1];
@@ -184,14 +207,23 @@ internal static class Menu
 
     private static async Task Sender(SettingsStore store, LabSettings settings, CancellationToken token)
     {
-        if (!SenderReady(settings.A))
-            settings = await ConfigureRole(store, settings, true, change: false, token);
-        var a = settings.A!;
-        using var player = new LabPlayback(a.Wave!.Path, a.Volume);
-        if (player.WaveSha256 != a.Wave.Sha256)
+        Console.WriteLine("1. Живой голос — говорить в обычный микрофон");
+        Console.WriteLine("2. Тестовая запись — автоматическое воспроизведение WAV/TTS");
+        string mode = SetupCli.Choice("Режим измерения (0 — назад)",
+            settings.LastSenderMode == "playback" ? "2" : "1", "0", "1", "2");
+        if (mode == "0")
+            return;
+        var savedPlayback = settings.SenderFor("playback");
+        bool playback = mode == "2";
+        var a = !playback ? ConfigureManual(settings, change: false) :
+            PlaybackReady(savedPlayback) ? savedPlayback! : await ConfigurePlayback(store, settings, change: false, token);
+        settings = settings.WithSender(a);
+        store.Save(settings);
+        using var player = playback ? new LabPlayback(a.Wave!.Path, a.Volume) : null;
+        if (player is not null && player.WaveSha256 != a.Wave!.Sha256)
             throw new InvalidDataException("Тестовый WAV изменился. Укажите его заново в настройках.");
         Console.WriteLine("Откройте приватный звонок Discord. Убедитесь, что все участники согласны на тестовый захват.");
-        Console.WriteLine("На A Discord должен слушать выбранный микрофон. B подтвердит участие перед захватом.");
+        Console.WriteLine($"Вход Discord и микрофон для захвата: {a.Microphone.Name}. B подтвердит участие перед захватом.");
         using var lobby = await Open(store, settings, true, token);
         while (true)
         {
@@ -200,7 +232,7 @@ internal static class Menu
                 throw new InvalidDataException("Сервер не вернул список получателей.");
             if (receivers.Length == 0)
             {
-                Console.WriteLine("Получателей пока нет. Попросите друга выбрать «Ожидать измерение».");
+                Console.WriteLine("Получателей пока нет. Попросите друга выбрать «Измерить задержку собеседника».");
                 if (SetupCli.Choice("1 — обновить список, 0 — в меню", "1", "1", "0") == "0")
                     return;
                 continue;
@@ -213,6 +245,9 @@ internal static class Menu
                 return Number("Выберите получателя (0 — в меню)", null, 0, receivers.Length);
             });
             if (target is null)
+                return;
+            Console.WriteLine($"Получатель: {target.Name}. Для каждой попытки разрешите захват тестовой речи и передачу короткого эталона.");
+            if (SetupCli.Choice("1 — согласен, 0 — в меню", "0", "0", "1") != "1")
                 return;
 
             var reply = await lobby.Send(new("lobby-request", Text: ComputerName(), RunId: target.Id), token);
@@ -241,16 +276,23 @@ internal static class Menu
             }
 
             Console.WriteLine("Участие подтверждено. Подготовка к измерению.");
-            await RunLab(store, settings).Sender(null, a.Microphone.Id,
-                new("playback", a.Rounds, store.Reports, a.PauseMs, a.Output!.Name, a.Volume)
-                { PlaybackWaveSha256 = player.WaveSha256 }, ct => player.Play(a.Output.Id, ct), token,
-                admission: lobby.Admit(reply));
+            await RunLab(store, settings).Sender(null, a.Microphone.Id, SenderOptions(a, store.Reports, player),
+                player is null ? null : ct => player.Play(a.Output!.Id, ct), token, admission: lobby.Admit(reply));
             return;
         }
     }
 
-    private static bool SenderReady(SenderSettings? a) => a is { Wave: not null, Output: not null } &&
-        File.Exists(a.Wave.Path) && Active(ProbeMode.Capture, a.Microphone) && Active(ProbeMode.Loopback, a.Output);
+    internal static LabOptions SenderOptions(SenderSettings sender, string reports, LabPlayback? player) =>
+        new(sender.Mode, sender.Rounds, reports, sender.PauseMs, player is null ? null : sender.Output?.Name,
+            player is null ? null : sender.Volume) { PlaybackWaveSha256 = player?.WaveSha256 };
+
+    private static AudioEndpoint[] CableDevices(ProbeMode mode) => WasapiProbe.List(mode).Where(device =>
+        device.Name.Contains("CABLE", StringComparison.OrdinalIgnoreCase) &&
+        device.Name.Contains(mode == ProbeMode.Capture ? "Output" : "Input", StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    private static bool PlaybackReady(SenderSettings? sender) => sender is { Wave: not null, Output: not null } &&
+        File.Exists(sender.Wave.Path) && CableDevices(ProbeMode.Capture).Any(d => d.Id == sender.Microphone.Id) &&
+        CableDevices(ProbeMode.Loopback).Any(d => d.Id == sender.Output.Id);
 
     private static bool Active(ProbeMode mode, SavedEndpoint? endpoint) =>
         endpoint is not null && WasapiProbe.List(mode).Any(d => d.Id == endpoint.Id);
@@ -259,9 +301,12 @@ internal static class Menu
     {
         if (Console.IsInputRedirected)
             throw new InvalidOperationException("Откройте EXE в обычном окне, чтобы подтвердить участие с клавиатуры.");
-        if (!Active(ProbeMode.Loopback, settings.B))
-            settings = await ConfigureRole(store, settings, false, change: false, token);
+        var endpoint = Active(ProbeMode.Loopback, settings.B) ? settings.B! :
+            Device(ReceiverDevice, ProbeMode.Loopback, settings.B);
+        if (settings.Role != "b" || settings.B != endpoint)
+            store.Save(settings = settings with { Role = "b", B = endpoint });
 
+        Console.WriteLine($"Захват выхода Discord: {endpoint.Name}.");
         using var lobby = await Open(store, settings, false, token);
         var state = await lobby.Send(new("lobby-register", Text: ComputerName()), token);
         if (state.Kind != "lobby-waiting")
@@ -293,7 +338,7 @@ internal static class Menu
                 continue;
             state = await lobby.Send(new(allow ? "lobby-accept" : "lobby-decline", RunId: offered), token);
             if (state.Kind == "welcome" && allow)
-                await RunLab(store, settings).Receiver(settings.B!.Id, token, reportRoot: store.Reports, admission: lobby.Admit(state));
+                await RunLab(store, settings).Receiver(endpoint.Id, token, reportRoot: store.Reports, admission: lobby.Admit(state));
             else
                 Console.WriteLine(state.Kind == "lobby-declined" ? "Участие отклонено." : "Запрос уже закрыт.");
             return;

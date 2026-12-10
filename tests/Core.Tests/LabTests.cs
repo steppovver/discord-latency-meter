@@ -131,13 +131,21 @@ public sealed class LabTests
         }
     }
 
-    [Fact]
-    public async Task LobbyApprovedClientsRunLabAndBReceivesSummary()
+    [Theory]
+    [InlineData("playback", "Matched")]
+    [InlineData("manual", "Matched")]
+    [InlineData("manual", "SourceRejected")]
+    [InlineData("manual", "WeakMatch")]
+    public async Task LobbyApprovedClientsRunLabAndBReceivesSummary(string mode, string expectedDsp)
     {
         await using var test = await LocalLab.Start();
         using var sender = await test.OpenLobby(true);
         using var receiver = await test.OpenLobby(false);
         var (source, rendered) = SyntheticSpeech.Create(distorted: true);
+        if (expectedDsp == "SourceRejected")
+            Array.Clear(source);
+        if (expectedDsp == "WeakMatch")
+            Array.Clear(rendered);
         var a = new SyntheticAudio(SyntheticSpeech.SourceRate, _ => source, TimeSpan.FromSeconds(2.4));
         var b = new SyntheticAudio(SyntheticSpeech.ReceiverRate, _ => rendered, TimeSpan.FromSeconds(3.7));
         using var aOutput = new StringWriter();
@@ -164,23 +172,49 @@ public sealed class LabTests
         Assert.Equal(request.RunId, aAdmission.Welcome.RunId);
         var bRun = new LabRun(test.Address, test.Access, b, bOutput, _ => { }, "SyntheticTest", russian: true)
             .Receiver("B", test.Token, reportRoot: test.Root, admission: bAdmission);
-        var aRun = new LabRun(test.Address, test.Access, a, aOutput, _ => { }, "SyntheticTest", russian: true)
-            .Sender(null, "A", new("playback", 3, test.Root, 500, "Synthetic output", 15),
-                _ => Task.CompletedTask, test.Token, admission: aAdmission);
+        int rounds = expectedDsp == "Matched" ? 3 : 1;
+        int countdowns = 0, playbacks = 0;
+        var aRun = new LabRun(test.Address, test.Access, a, aOutput, _ => countdowns++, "SyntheticTest", russian: true)
+            .Sender(null, "A", new(mode, rounds, test.Root, 500,
+                    mode == "playback" ? "Synthetic output" : null, mode == "playback" ? 15 : null),
+                mode == "playback" ? _ => { playbacks++; return Task.CompletedTask; } : null,
+                test.Token, admission: aAdmission);
         Assert.Equal(new[] { 0, 0 }, await Task.WhenAll(aRun, bRun));
-        Assert.Equal(3, a.Starts);
-        Assert.Equal(3, b.Starts);
-        Assert.Contains("DSP: 3/3", aOutput.ToString());
-        Assert.Contains("DSP: 3/3", bOutput.ToString());
+        Assert.Equal(rounds, a.Starts);
+        Assert.Equal(rounds, b.Starts);
+        Assert.Equal(rounds, countdowns);
+        Assert.Equal(mode == "playback" ? rounds : 0, playbacks);
+        int matched = expectedDsp == "Matched" ? rounds : 0;
+        Assert.Contains($"DSP: {matched}/{rounds}", aOutput.ToString());
+        Assert.Contains($"DSP: {matched}/{rounds}", bOutput.ToString());
+        if (mode == "manual")
+        {
+            Assert.Contains("Говорите примерно 3–4 секунды", aOutput.ToString());
+            Assert.Contains("Говорите сейчас.", aOutput.ToString());
+            Assert.DoesNotContain("Воспроизведение тестовой фразы.", aOutput.ToString());
+        }
         Assert.Empty(Directory.GetFiles(test.Root, "*.wav", SearchOption.AllDirectories));
         using var results = test.Results();
         Assert.Equal(1, results.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.Equal("SyntheticTest", results.RootElement.GetProperty("audioOrigin").GetString());
         Assert.Equal("Completed", results.RootElement.GetProperty("status").GetString());
-        Assert.Equal(3, results.RootElement.GetProperty("trials").GetArrayLength());
+        Assert.Equal(rounds, results.RootElement.GetProperty("trials").GetArrayLength());
+        foreach (var trial in results.RootElement.GetProperty("trials").EnumerateArray())
+        {
+            var outcome = trial.GetProperty("outcome");
+            Assert.Equal(expectedDsp, outcome.GetProperty("dspStatus").GetString());
+            if (matched == 0)
+            {
+                Assert.Equal(JsonValueKind.Null, outcome.GetProperty("acceptedDelay").ValueKind);
+                Assert.Equal(JsonValueKind.Null, outcome.GetProperty("diagnosticDelay").ValueKind);
+                string reason = expectedDsp == "SourceRejected" ? "InsufficientSourceActivity" : expectedDsp;
+                Assert.Contains(reason, aOutput.ToString());
+                Assert.Contains(reason, bOutput.ToString());
+            }
+        }
         using var bReport = JsonDocument.Parse(File.ReadAllText(Assert.Single(Directory.GetFiles(test.Root, "receiver.json", SearchOption.AllDirectories))));
-        Assert.Equal(3, bReport.RootElement.GetProperty("summary").GetProperty("matched").GetInt32());
-        Assert.Equal(3, bReport.RootElement.GetProperty("summary").GetProperty("attempts").GetInt32());
+        Assert.Equal(matched, bReport.RootElement.GetProperty("summary").GetProperty("matched").GetInt32());
+        Assert.Equal(rounds, bReport.RootElement.GetProperty("summary").GetProperty("attempts").GetInt32());
         Assert.Contains("Accepted latency measurements", File.ReadAllText(
             Assert.Single(Directory.GetFiles(test.Root, "summary.md", SearchOption.AllDirectories))));
     }

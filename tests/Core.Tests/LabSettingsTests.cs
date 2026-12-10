@@ -18,6 +18,58 @@ public sealed class LabSettingsTests : IDisposable
     private SettingsStore Store => new(Path.Combine(home, "DelayMeter"));
 
     [Fact]
+    public void LiveVoiceAndPlaybackSettingsSurviveRoleSwitchesIndependently()
+    {
+        var store = Store;
+        var cable = new SavedEndpoint("cable-mic", "CABLE Output (VB-Audio Virtual Cable)");
+        var playback = new SenderSettings(cable, new("cable-out", "CABLE Input"), "playback", 15, 5, 2000,
+            new("old.wav", "old-hash"));
+        // A pre-existing digital profile still works, but cannot supply the live microphone.
+        store.Save(new("a", Server, playback));
+        var old = store.Load();
+        Assert.Null(old.LastSenderMode);
+        Assert.Equal(playback, old.SenderFor("playback"));
+        var manual = Menu.SelectManual(old, [new(cable.Id, cable.Name), new(Microphone.Id, Microphone.Name)],
+            change: false, (devices, previous) =>
+            {
+                Assert.Null(previous);
+                Assert.Equal(Microphone.Id, Assert.Single(devices).Id);
+                return Microphone;
+            });
+        store.Save(old.WithSender(manual));
+        store.Save(store.Load() with { Role = "b", B = Speaker });
+        var b = store.Load();
+        Assert.Equal("b", b.Role);
+        Assert.Equal("manual", b.LastSenderMode);
+        Assert.Equal(playback, b.SenderFor("playback"));
+        var reused = Menu.SelectManual(b, [new(Microphone.Id, Microphone.Name)], change: false,
+            (_, _) => throw new InvalidOperationException("The saved physical microphone should be reused."));
+        store.Save(b.WithSender(reused));
+        var a = store.Load();
+        Assert.Equal("a", a.Role);
+        Assert.Equal(Speaker, a.B);
+        Assert.Equal(manual, a.SenderFor("manual"));
+        Assert.Equal(3, manual.Rounds);
+        Assert.Null(manual.Output);
+        Assert.Null(manual.Wave);
+        Assert.False(File.Exists(store.WavePath));
+        var options = Menu.SenderOptions(manual, store.Reports, null);
+        Assert.Equal("manual", options.Mode);
+        Assert.Null(options.PlaybackDevice);
+        Assert.Null(options.VolumePercent);
+        Assert.Null(options.PlaybackWaveSha256);
+
+        store.Save(a.WithSender(playback));
+        var both = store.Load();
+        Assert.Equal("playback", both.LastSenderMode);
+        Assert.Equal(manual, both.SenderFor("manual"));
+        Assert.Equal(Speaker, both.B);
+
+        Assert.Throws<InvalidOperationException>(() => Menu.SelectManual(both, [new(cable.Id, cable.Name)],
+            change: false, (_, _) => throw new Exception("A virtual cable should not be offered.")));
+    }
+
+    [Fact]
     public async Task ConfigurationAndProtectedTokenSurviveNewProcesses()
     {
         var store = Store;
@@ -140,14 +192,14 @@ public sealed class LabSettingsTests : IDisposable
     }
 
     [Fact]
-    public async Task NoArgumentsOpensFirstRunAndThenMenuWithoutCredentials()
+    public async Task NoArgumentsOpensMenuWithoutSetupOrCredentials()
     {
-        var result = await Cli([], "0\n5\n0\n");
+        var result = await Cli([], "0\n");
         Assert.Equal(0, result.Exit);
         Assert.Contains("DISCORD LATENCY METER", result.Output);
-        Assert.Contains("Настройка", result.Output);
-        Assert.Contains("Начать измерение", result.Output);
-        Assert.Contains("Ожидать измерение", result.Output);
+        Assert.Contains("1. Измерить задержку моего голоса", result.Output);
+        Assert.Contains("2. Измерить задержку собеседника", result.Output);
+        Assert.DoesNotContain("Номер устройства", result.Output);
         Assert.DoesNotContain("Введите токен", result.Output);
         Assert.Empty(result.Error);
     }
@@ -158,11 +210,11 @@ public sealed class LabSettingsTests : IDisposable
         var devices = WasapiProbe.List(ProbeMode.Loopback);
         if (devices.Count == 0)
         {
-            var empty = await Cli([], "2\n0\n");
+            var empty = await Cli([], "4\n3\n0\n");
             Assert.Contains("Подключите или включите", empty.Output);
             return;
         }
-        var result = await Cli([], "2\n\n0\n");
+        var result = await Cli([], "4\n3\n\n0\n");
         Assert.Equal(0, result.Exit);
         Assert.Contains("Настройки сохранены", result.Output);
         Assert.Equal(devices[0].Id, Store.Load().B?.Id);

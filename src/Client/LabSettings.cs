@@ -17,7 +17,23 @@ internal sealed record SavedWave(string Path, string Sha256);
 internal sealed record SenderSettings(SavedEndpoint Microphone, SavedEndpoint? Output, string Mode,
     int Volume, int Rounds, int PauseMs, SavedWave? Wave);
 internal sealed record LabSettings(string? Role = null, string? Server = null, SenderSettings? A = null,
-    SavedEndpoint? B = null);
+    SavedEndpoint? B = null)
+{
+    // A retains the previous JSON format. Old profiles can contain either CLI mode.
+    public SenderSettings? ManualA { get; init; }
+    public string? LastSenderMode { get; init; }
+
+    public SenderSettings? SenderFor(string mode) => mode switch
+    {
+        "manual" => ManualA ?? (A is { Mode: "manual" } ? A : null),
+        "playback" => A is { Mode: "playback" } ? A : null,
+        _ => null
+    };
+
+    public LabSettings WithSender(SenderSettings sender) => sender.Mode == "manual"
+        ? this with { Role = "a", ManualA = sender, LastSenderMode = sender.Mode }
+        : this with { Role = "a", A = sender, LastSenderMode = sender.Mode, ManualA = SenderFor("manual") };
+}
 
 internal sealed class SettingsStore(string root)
 {

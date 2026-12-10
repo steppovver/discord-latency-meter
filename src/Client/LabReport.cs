@@ -13,15 +13,20 @@ internal sealed record LabOutcome(string DspStatus, string ClockStatus, string? 
     decimal? CombinedWidthMs = null, LabInterval? AcceptedDelay = null, LabInterval? DiagnosticDelay = null,
     string? ClockDetail = null)
 {
-    public static LabOutcome Evaluate(LabSource? source, LabReceiver receiver)
+    public static LabOutcome Evaluate(LabSource? source, LabReceiver receiver) =>
+        Evaluate(receiver, source?.Clock.Projection,
+            source?.Activity is { Status: not "Selected" } activity ? activity.Status : null, source?.Clock.Status);
+
+    public static LabOutcome Evaluate(LabReceiver receiver, ServerTimeProjection? sourceProjection,
+        string? sourceRejection, string? sourceClockStatus = null)
     {
         string dsp = receiver.Dsp?.Status ?? "NotEvaluated";
         if (dsp != "Matched")
-            return new(dsp, "NotEvaluated", source?.Activity is { Status: not "Selected" } activity ? activity.Status : dsp);
-        if (source?.Clock.Projection is not { } a || receiver.Clock?.Projection is not { } b)
-            return new(dsp, "ClockUnavailable", source?.Clock.Projection is null
+            return new(dsp, "NotEvaluated", sourceRejection ?? dsp);
+        if (sourceProjection is not { } a || receiver.Clock?.Projection is not { } b)
+            return new(dsp, "ClockUnavailable", sourceProjection is null
                 ? "SenderClockUnavailable" : "ReceiverClockUnavailable",
-                ClockDetail: $"A={source?.Clock.Status ?? "Unavailable"}; B={receiver.Clock?.Status ?? "Unavailable"}");
+                ClockDetail: $"A={sourceClockStatus ?? (sourceProjection is null ? "Unavailable" : "Success")}; B={receiver.Clock?.Status ?? "Unavailable"}");
         var status = ClockDelay.TryMeasure(a, b, out var delay, out var details, out var diagnostic);
         decimal? width = (decimal?)details.CombinedWidthNanoseconds / 1_000_000;
         if (status != ClockProjectionStatus.Success)

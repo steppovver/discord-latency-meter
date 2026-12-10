@@ -191,7 +191,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                         started++;
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                         attempt.CancelAfter(TimeSpan.FromSeconds(LabProtocol.TrialSeconds));
-                        failedTrial = !await ReceiveTrial(connection, endpoint, welcome.RunId, previous,
+                        failedTrial = !await ReceiveTrial(connection, endpoint, welcome.RunId, previous, started,
                             state.SaveAudio ? audioRoot : null, attempt.Token, lifetime.Token);
                         if (!failedTrial)
                             completed++;
@@ -323,8 +323,12 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
     {
         using var recording = CancellationTokenSource.CreateLinkedTokenSource(token);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var capture = audio.Capture(ProbeMode.Capture, endpoint, epoch, () => started.TrySetResult(),
-            () => countdown(recording.Token), recording.Token, retainChannels);
+        var capture = audio.Capture(ProbeMode.Capture, endpoint, epoch, () => started.TrySetResult(), () =>
+        {
+            if (russian && play is null)
+                output.WriteLine("После обратного отсчёта произнесите несколько предложений обычным голосом. Говорите примерно 3–4 секунды.");
+            countdown(recording.Token);
+        }, recording.Token, retainChannels);
         Task? playback = null;
         try
         {
@@ -333,7 +337,8 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 await capture;
                 throw new InvalidDataException("Microphone capture did not start.");
             }
-            output.WriteLine(russian ? "Воспроизведение тестовой фразы." : play is null ? "Speak now." : "Playing the test WAV.");
+            output.WriteLine(play is null ? (russian ? "Говорите сейчас." : "Speak now.") :
+                (russian ? "Воспроизведение тестовой фразы." : "Playing the test WAV."));
             if (play is not null)
             {
                 playback = play(recording.Token);
@@ -363,7 +368,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         }
     }
 
-    private async Task<bool> ReceiveTrial(TrialConnection connection, string endpoint, Guid runId, Guid trialId,
+    private async Task<bool> ReceiveTrial(TrialConnection connection, string endpoint, Guid runId, Guid trialId, int number,
         string? audioRoot, CancellationToken token, CancellationToken session)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -413,8 +418,12 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             clock = await connection.LabProjection(marker, token);
             if (dsp.Status == "Matched" && marker is null)
                 clock = clock with { Status = "NoContinuousReceiverTimestamps" };
+            var diagnostics = new LabReceiver(LabReport.Build, metrics, dsp, clock);
             await connection.Send(new("result", Text: dsp.Status == "Matched" ? "Matched" : "Rejected",
-                TrialId: trialId, Receiver: new(LabReport.Build, metrics, dsp, clock)), token);
+                TrialId: trialId, Receiver: diagnostics), token);
+            if (russian)
+                LabPresentation.PrintAttempt(output, number, LabOutcome.Evaluate(diagnostics, metadata.Projection,
+                    pcm is null ? metadata.Text : null));
             return true;
         }
         catch (Exception error) when (IsSessionError(error) && !session.IsCancellationRequested)
