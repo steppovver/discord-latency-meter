@@ -131,6 +131,120 @@ public sealed class LabTests
         }
     }
 
+    [Fact]
+    public async Task LobbyApprovedClientsRunLabAndBReceivesSummary()
+    {
+        await using var test = await LocalLab.Start();
+        using var sender = await test.OpenLobby(true);
+        using var receiver = await test.OpenLobby(false);
+        var (source, rendered) = SyntheticSpeech.Create(distorted: true);
+        var a = new SyntheticAudio(SyntheticSpeech.SourceRate, _ => source, TimeSpan.FromSeconds(2.4));
+        var b = new SyntheticAudio(SyntheticSpeech.ReceiverRate, _ => rendered, TimeSpan.FromSeconds(3.7));
+        using var aOutput = new StringWriter();
+        using var bOutput = new StringWriter();
+
+        Assert.Equal("lobby-waiting", (await receiver.Send(new("lobby-register", Text: "Home B"), test.Token)).Kind);
+        var target = Assert.Single((await sender.Send(new("lobby-list"), test.Token)).Lobby!);
+        Assert.Equal("Home B", target.Name);
+        var request = await sender.Send(new("lobby-request", Text: "Home A", RunId: target.Id), test.Token);
+        Assert.Equal("lobby-pending", request.Kind);
+        Assert.NotEqual(Guid.Empty, request.RunId);
+        var offer = await receiver.Send(new("lobby-status"), test.Token);
+        Assert.Equal(("lobby-offer", "Home A", request.RunId), (offer.Kind, offer.Text, offer.RunId));
+        Assert.Equal("error", (await sender.Send(new("lab-start", TrialId: Guid.NewGuid()), test.Token)).Kind);
+        Assert.Equal("error", (await sender.Send(new("lobby-accept", RunId: offer.RunId), test.Token)).Kind);
+        Assert.Equal("error", (await receiver.Send(new("lobby-accept", RunId: Guid.NewGuid()), test.Token)).Kind);
+        Assert.Equal("error", (await receiver.Send(new("lab-prepare", Build: LabReport.Build), test.Token)).Kind);
+        Assert.Equal(0, a.Starts);
+        Assert.Equal(0, b.Starts);
+
+        var bAdmission = receiver.Admit(await receiver.Send(new("lobby-accept", RunId: offer.RunId), test.Token));
+        var aAdmission = sender.Admit(await sender.Send(new("lobby-status"), test.Token));
+        Assert.Equal(aAdmission.Welcome.RunId, bAdmission.Welcome.RunId);
+        Assert.Equal(request.RunId, aAdmission.Welcome.RunId);
+        var bRun = new LabRun(test.Address, test.Access, b, bOutput, _ => { }, "SyntheticTest", russian: true)
+            .Receiver("B", test.Token, reportRoot: test.Root, admission: bAdmission);
+        var aRun = new LabRun(test.Address, test.Access, a, aOutput, _ => { }, "SyntheticTest", russian: true)
+            .Sender(null, "A", new("playback", 3, test.Root, 500, "Synthetic output", 15),
+                _ => Task.CompletedTask, test.Token, admission: aAdmission);
+        Assert.Equal(new[] { 0, 0 }, await Task.WhenAll(aRun, bRun));
+        Assert.Equal(3, a.Starts);
+        Assert.Equal(3, b.Starts);
+        Assert.Contains("DSP: 3/3", aOutput.ToString());
+        Assert.Contains("DSP: 3/3", bOutput.ToString());
+        Assert.Empty(Directory.GetFiles(test.Root, "*.wav", SearchOption.AllDirectories));
+        using var results = test.Results();
+        Assert.Equal(1, results.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal("SyntheticTest", results.RootElement.GetProperty("audioOrigin").GetString());
+        Assert.Equal("Completed", results.RootElement.GetProperty("status").GetString());
+        Assert.Equal(3, results.RootElement.GetProperty("trials").GetArrayLength());
+        using var bReport = JsonDocument.Parse(File.ReadAllText(Assert.Single(Directory.GetFiles(test.Root, "receiver.json", SearchOption.AllDirectories))));
+        Assert.Equal(3, bReport.RootElement.GetProperty("summary").GetProperty("matched").GetInt32());
+        Assert.Equal(3, bReport.RootElement.GetProperty("summary").GetProperty("attempts").GetInt32());
+        Assert.Contains("Accepted latency measurements", File.ReadAllText(
+            Assert.Single(Directory.GetFiles(test.Root, "summary.md", SearchOption.AllDirectories))));
+    }
+
+    [Fact]
+    public async Task LobbyReservesReceiverForOneSenderAndHandlesRefusalAndReconnect()
+    {
+        await using var test = await LocalLab.Start();
+        using var b = await test.OpenLobby(false);
+        using var other = await test.OpenLobby(false);
+        using var first = await test.OpenLobby(true);
+        using var second = await test.OpenLobby(true);
+        await b.Send(new("lobby-register", Text: "First B"), test.Token);
+        await other.Send(new("lobby-register", Text: "Second B"), test.Token);
+        var list = (await first.Send(new("lobby-list"), test.Token)).Lobby!;
+        Assert.Equal(new[] { "First B", "Second B" }, list.Select(x => x.Name));
+        var target = list[0];
+        var request = new Message("lobby-request", Text: "Test A", RunId: target.Id);
+        var replies = await Task.WhenAll(first.Send(request, test.Token), second.Send(request, test.Token));
+        Assert.Single(replies, r => r.Kind == "lobby-unavailable");
+        var won = Assert.Single(replies, r => r.Kind == "lobby-pending");
+        var winner = replies[0] == won ? first : second;
+        var loser = winner == first ? second : first;
+        Assert.Equal("lobby-declined", (await b.Send(new("lobby-decline", RunId: won.RunId), test.Token)).Kind);
+        Assert.Equal("lobby-declined", (await winner.Send(new("lobby-status"), test.Token)).Kind);
+        Assert.Equal("lobby-pending", (await loser.Send(request, test.Token)).Kind);
+        b.Dispose();
+        Message disconnected;
+        do
+        {
+            await Task.Delay(50, test.Token);
+            disconnected = await loser.Send(new("lobby-status"), test.Token);
+        } while (disconnected.Kind == "lobby-pending");
+        Assert.Equal("lobby-disconnected", disconnected.Kind);
+        using var reopened = await test.OpenLobby(false);
+        await reopened.Send(new("lobby-register", Text: "First B"), test.Token);
+        var reconnected = (await first.Send(new("lobby-list"), test.Token)).Lobby!.First();
+        Assert.Equal(target.Name, reconnected.Name);
+        Assert.NotEqual(target.Id, reconnected.Id);
+        Assert.Equal("lobby-unavailable", (await first.Send(request, test.Token)).Kind);
+        Assert.Equal("lobby-pending", (await first.Send(request with { RunId = reconnected.Id }, test.Token)).Kind);
+    }
+
+    [Fact]
+    public async Task LobbyExpiresUnansweredOfferAndRejectsLateConsent()
+    {
+        await using var test = await LocalLab.Start();
+        using var b = await test.OpenLobby(false);
+        using var a = await test.OpenLobby(true);
+        await b.Send(new("lobby-register", Text: "Timeout B"), test.Token);
+        Guid target = Assert.Single((await a.Send(new("lobby-list"), test.Token)).Lobby!).Id;
+        var request = await a.Send(new("lobby-request", Text: "Timeout A", RunId: target), test.Token);
+        Message state;
+        do
+        {
+            await Task.Delay(200, test.Token);
+            await b.Send(new("lobby-status"), test.Token);
+            state = await a.Send(new("lobby-status"), test.Token);
+        } while (state.Kind == "lobby-pending");
+        Assert.Equal("lobby-expired", state.Kind);
+        Assert.Equal("error", (await b.Send(new("lobby-accept", RunId: request.RunId), test.Token)).Kind);
+        Assert.Equal(target, Assert.Single((await a.Send(new("lobby-list"), test.Token)).Lobby!).Id);
+    }
+
     [Theory]
     [InlineData("manual")]
     [InlineData("playback")]
@@ -615,6 +729,21 @@ public sealed class LabTests
 
         public JsonDocument Results() =>
             JsonDocument.Parse(File.ReadAllText(Directory.GetFiles(Root, "results.json", SearchOption.AllDirectories).Single()));
+
+        public async Task<LobbyClient> OpenLobby(bool sender)
+        {
+            var lobby = new LobbyClient();
+            try
+            {
+                await lobby.Open(Address, Access, sender, Token);
+                return lobby;
+            }
+            catch
+            {
+                lobby.Dispose();
+                throw;
+            }
+        }
 
         public async Task<ClientWebSocket> Connect(string role, string? code = null)
         {

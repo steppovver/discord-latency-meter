@@ -34,6 +34,8 @@ internal static class Program
     {
         Console.OutputEncoding = Encoding.UTF8;
         CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+        if (args.Length == 0)
+            return await Menu.Run(SettingsStore.Local());
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += handler;
@@ -41,7 +43,7 @@ internal static class Program
         {
             switch (args)
             {
-                case [] or ["help"] or ["--help"]:
+                case ["help"] or ["--help"]:
                     return Usage(0);
                 case ["help", var topic] when CommandArguments.ContainsKey(topic):
                     return Usage(0, topic);

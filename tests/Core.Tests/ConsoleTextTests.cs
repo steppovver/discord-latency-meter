@@ -6,7 +6,7 @@ namespace DelayMeasure.Core.Tests;
 public sealed class ConsoleTextTests
 {
     [Fact]
-    public void ConsoleMessageSourcesUseAscii()
+    public void ConsoleMessageSourcesUseAsciiOutsideRussianConsoleFlow()
     {
         DirectoryInfo? root = new(AppContext.BaseDirectory);
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "DelayMeasure.slnx")))
@@ -23,6 +23,10 @@ public sealed class ConsoleTextTests
             {
                 string path = Path.GetRelativePath(directory, file);
                 if (path.Split(Path.DirectorySeparatorChar).Any(part => part is "bin" or "obj"))
+                    continue;
+
+                if (project == "Client" && path is ("Menu.cs" or "LabPresentation.cs" or "LobbyClient.cs" or
+                    "LabRun.cs" or "LatestReport.cs" or "SetupAudio.cs"))
                     continue;
 
                 int lineNumber = 0;

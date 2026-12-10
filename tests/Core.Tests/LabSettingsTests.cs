@@ -140,6 +140,39 @@ public sealed class LabSettingsTests : IDisposable
     }
 
     [Fact]
+    public async Task NoArgumentsOpensFirstRunAndThenMenuWithoutCredentials()
+    {
+        var result = await Cli([], "0\n5\n0\n");
+        Assert.Equal(0, result.Exit);
+        Assert.Contains("DISCORD LATENCY METER", result.Output);
+        Assert.Contains("Настройка", result.Output);
+        Assert.Contains("Начать измерение", result.Output);
+        Assert.Contains("Ожидать измерение", result.Output);
+        Assert.DoesNotContain("Введите токен", result.Output);
+        Assert.Empty(result.Error);
+    }
+
+    [Fact]
+    public async Task ReceiverFirstRunSavesEndpointWithoutPairingOrTokenWhenRenderDeviceIsAvailable()
+    {
+        var devices = WasapiProbe.List(ProbeMode.Loopback);
+        if (devices.Count == 0)
+        {
+            var empty = await Cli([], "2\n0\n");
+            Assert.Contains("Подключите или включите", empty.Output);
+            return;
+        }
+        var result = await Cli([], "2\n\n0\n");
+        Assert.Equal(0, result.Exit);
+        Assert.Contains("Настройки сохранены", result.Output);
+        Assert.Equal(devices[0].Id, Store.Load().B?.Id);
+        Assert.Null(Store.Load().Server);
+        Assert.False(Store.HasToken);
+        var reopened = await Cli([], "0\n");
+        Assert.DoesNotContain("Настройка:", reopened.Output);
+    }
+
+    [Fact]
     public async Task BothShortAndLegacyCommandsRequireConsentBeforeConfigurationOrAudio()
     {
         foreach (string[] args in new string[][] {
@@ -159,9 +192,9 @@ public sealed class LabSettingsTests : IDisposable
 
     public void Dispose() => Directory.Delete(home, recursive: true);
 
-    private async Task<(int Exit, string Output, string Error)> Cli(string[] args)
+    private async Task<(int Exit, string Output, string Error)> Cli(string[] args, string? input = null)
     {
-        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8 };
         start.ArgumentList.Add("exec");
         start.ArgumentList.Add("--runtimeconfig");
         start.ArgumentList.Add(typeof(LabSettingsTests).Assembly.Location.Replace(".dll", ".runtimeconfig.json"));
@@ -176,6 +209,9 @@ public sealed class LabSettingsTests : IDisposable
         using var process = Process.Start(start)!;
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
+        if (input is not null)
+            await process.StandardInput.WriteAsync(input);
+        process.StandardInput.Close();
         await process.WaitForExitAsync(TestContext.Current.CancellationToken);
         return (process.ExitCode, await output, await error);
     }

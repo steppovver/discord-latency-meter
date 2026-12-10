@@ -15,7 +15,9 @@ public sealed record Message(string Kind, Guid Epoch = default, ulong Seq = 0, l
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LabReceiver? Receiver = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Guid RunId = default,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ClientBuild? Build = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SaveAudio = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SaveAudio = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LobbyReceiver[]? Lobby = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LabResult? Summary = null);
 
 public static class Wire
 {

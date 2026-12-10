@@ -17,17 +17,17 @@ internal sealed record LabOptions(string Mode, int Rounds, string ReportRoot, in
 }
 
 internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWriter output,
-    Action<CancellationToken> countdown, string audioOrigin = "WASAPI")
+    Action<CancellationToken> countdown, string audioOrigin = "WASAPI", bool russian = false)
 {
     public async Task<int> Sender(string? code, string endpoint, LabOptions options, Func<CancellationToken, Task>? play,
-        CancellationToken user, TrustedPeer? peer = null)
+        CancellationToken user, TrustedPeer? peer = null, LabAdmission? admission = null)
     {
         var report = new LabReport(options.Rounds, options.Mode, options.PauseMs, options.PlaybackDevice, options.VolumePercent,
             audioOrigin) { PlaybackWaveSha256 = options.PlaybackWaveSha256 };
         LabTrialReport? current = null;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(user);
         lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.SessionSeconds));
-        using var socket = new ClientWebSocket();
+        using var socket = admission?.Socket ?? new ClientWebSocket();
         LabFault? disconnected = null;
         try
         {
@@ -38,7 +38,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             }
             // Give the paired series its full lifetime after discovery.
             lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.SessionSeconds));
-            var welcome = await Connect(socket, true, code, lifetime.Token);
+            var welcome = admission?.Welcome ?? await Connect(socket, true, code, lifetime.Token);
             report.RunId = welcome.RunId;
             using var connection = new TrialConnection(socket, new(welcome.Epoch), new(Guid.NewGuid()), lab: true);
             var sync = Monitor(connection, lifetime, fault => disconnected = fault);
@@ -56,7 +56,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                         report.BBuild);
                     report.Trials.Add(current);
                     report.Save(options.ReportRoot);
-                    output.WriteLine($"Trial {i}/{options.Rounds}");
+                    output.WriteLine(russian ? $"Запуск попытки {i}/{options.Rounds}" : $"Trial {i}/{options.Rounds}");
                     using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                     attempt.CancelAfter(TimeSpan.FromSeconds(LabProtocol.TrialSeconds));
                     using var captureWindow = CancellationTokenSource.CreateLinkedTokenSource(attempt.Token);
@@ -77,16 +77,30 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                         break;
                     }
                     current.Status = "Completed";
-                    output.WriteLine($"  DSP {current.Outcome!.DspStatus}; clocks {current.Outcome.ClockStatus}; " +
-                        $"latency {(current.Outcome.AcceptedDelay is null ? "unknown" : "accepted")}.");
+                    if (russian)
+                        LabPresentation.PrintAttempt(output, i, current.Outcome!);
+                    else
+                    {
+                        var outcome = current.Outcome!;
+                        string latency = outcome.AcceptedDelay is not null ? "accepted" :
+                            LabPresentation.Preliminary(outcome) is { } estimate ? $"~{estimate.EstimateMs:0} ms (Preliminary, NOT ACCEPTED)" :
+                            "unknown";
+                        output.WriteLine($"  DSP {outcome.DspStatus}; clocks {outcome.ClockStatus}; latency {latency}.");
+                    }
                     current = null;
                     report.Save(options.ReportRoot);
                     if (i < options.Rounds)
                         await Task.Delay(options.PauseMs, lifetime.Token);
                 }
-                await connection.Send(new("lab-end"), lifetime.Token);
+                var result = LabPresentation.Result(report.Trials.Select(t => t.Outcome));
+                await connection.Send(new("lab-end", Summary: admission is not null ? result : null), lifetime.Token);
                 await WaitForPeer(connection, "acknowledged", TimeSpan.FromSeconds(5), lifetime.Token);
                 report.Status = report.Error is null ? "Completed" : "Failed";
+                if (russian)
+                {
+                    output.WriteLine(report.Error is null ? "ИЗМЕРЕНИЕ ЗАВЕРШЕНО" : "СЕРИЯ ЗАВЕРШЕНА ДОСРОЧНО");
+                    LabPresentation.Print(output, result);
+                }
             }
             finally
             {
@@ -106,12 +120,13 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 current.Error = fault;
                 current.EndedUtc = DateTimeOffset.UtcNow;
             }
-            output.WriteLine($"Lab session ended: {fault.Code}.");
+            output.WriteLine(russian ? Menu.SessionFailure(fault.Code) : $"Lab session ended: {fault.Code}.");
         }
         finally
         {
             report.EndedUtc = DateTimeOffset.UtcNow;
-            output.WriteLine($"Lab report: {report.Save(options.ReportRoot)}");
+            string reportPath = report.Save(options.ReportRoot);
+            output.WriteLine(russian ? $"Отчёт сохранён: {reportPath}" : $"Lab report: {reportPath}");
         }
         return report.Status switch
         {
@@ -123,26 +138,32 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
     }
 
     public async Task<int> Receiver(string endpoint, CancellationToken user, string? audioRoot = null,
-        TrustedPeer? peer = null, string? reportRoot = null)
+        TrustedPeer? peer = null, string? reportRoot = null, LabAdmission? admission = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(user);
         lifetime.CancelAfter(TimeSpan.FromSeconds(LabProtocol.PairingSeconds + LabProtocol.SessionSeconds));
-        using var socket = new ClientWebSocket();
+        using var socket = admission?.Socket ?? new ClientWebSocket();
         LabFault? disconnected = null;
         bool failedTrial = false;
+        LabResult? summary = null;
         Guid runId = Guid.NewGuid();
         int started = 0, completed = 0;
         string status = "Failed";
         DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
         try
         {
-            var welcome = await Connect(socket, false, null, lifetime.Token, peer);
+            var welcome = admission?.Welcome ?? await Connect(socket, false, null, lifetime.Token, peer);
             runId = welcome.RunId;
-            if (peer is null)
-                output.WriteLine($"One-time lab pairing code (share privately; expires in {LabProtocol.PairingSeconds} s): {welcome.Text}");
+            if (admission is not null)
+                output.WriteLine("Участие подтверждено. Подготовка к измерению. Ctrl+C — отмена.");
             else
-                output.WriteLine($"Trusted sender '{peer.Name}' can join this session for {LabProtocol.PairingSeconds} s.");
-            output.WriteLine("Waiting with audio capture off. Press Ctrl+C to cancel the session.");
+            {
+                if (peer is null)
+                    output.WriteLine($"One-time lab pairing code (share privately; expires in {LabProtocol.PairingSeconds} s): {welcome.Text}");
+                else
+                    output.WriteLine($"Trusted sender '{peer.Name}' can join this session for {LabProtocol.PairingSeconds} s.");
+                output.WriteLine("Waiting with audio capture off. Press Ctrl+C to cancel the session.");
+            }
             using var connection = new TrialConnection(socket, new(welcome.Epoch), new(Guid.NewGuid()), lab: true);
             var sync = Monitor(connection, lifetime, fault => disconnected = fault);
             try
@@ -157,6 +178,11 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                     {
                         await connection.Send(new("lab-ack"), lifetime.Token);
                         status = failedTrial ? "Failed" : "Completed";
+                        if (admission is not null && state.Summary is { } result && result.IsValid())
+                        {
+                            summary = result;
+                            LabPresentation.Print(output, result);
+                        }
                         return failedTrial ? 1 : 0;
                     }
                     if (state.Kind == "armed" && state.TrialId != Guid.Empty && state.TrialId != previous)
@@ -185,13 +211,13 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
         {
             var fault = user.IsCancellationRequested ? new LabFault("Cancelled") : disconnected ?? Describe(error);
             status = fault.Code;
-            output.WriteLine($"Lab agent stopped: {fault.Code}.");
+            output.WriteLine(russian ? Menu.SessionFailure(fault.Code) : $"Lab agent stopped: {fault.Code}.");
             return fault.Code == "Cancelled" || fault.Code.EndsWith("Timeout", StringComparison.Ordinal) ? 3 : 1;
         }
         finally
         {
             if (reportRoot is not null)
-                LatestReport.SaveReceiver(reportRoot, runId, status, started, completed, startedUtc);
+                LatestReport.SaveReceiver(reportRoot, runId, status, started, completed, startedUtc, summary);
         }
     }
 
@@ -307,7 +333,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 await capture;
                 throw new InvalidDataException("Microphone capture did not start.");
             }
-            output.WriteLine(play is null ? "Speak now." : "Playing the test WAV.");
+            output.WriteLine(russian ? "Воспроизведение тестовой фразы." : play is null ? "Speak now." : "Playing the test WAV.");
             if (play is not null)
             {
                 playback = play(recording.Token);
@@ -356,7 +382,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
                 await capture;
                 throw new InvalidDataException("Loopback capture did not start.");
             }
-            output.WriteLine($"Recording loopback for trial {trialId}.");
+            output.WriteLine(russian ? "Захват выхода Discord для текущей попытки." : $"Recording loopback for trial {trialId}.");
             await connection.Send(new("ready", TrialId: trialId), token);
             received = await capture;
             metrics = CaptureMetrics(received);
@@ -402,7 +428,7 @@ internal sealed class LabRun(Uri server, string access, ILabAudio audio, TextWri
             }
             catch (Exception) { }
             var fault = Describe(error);
-            output.WriteLine($"Receiver trial failed: {fault.Code}.");
+            output.WriteLine(russian ? Menu.SessionFailure(fault.Code) : $"Receiver trial failed: {fault.Code}.");
             await connection.Send(new("lab-fault", TrialId: trialId,
                 Receiver: new(LabReport.Build, metrics, null, clock, fault)), session);
             return false;

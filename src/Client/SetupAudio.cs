@@ -1,4 +1,5 @@
-using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using DelayMeasure.Core;
 using DelayMeasure.WindowsAudio;
 
@@ -6,7 +7,7 @@ namespace DelayMeasure.Client;
 
 internal static class SetupAudio
 {
-    public static async Task<SavedWave> Configure(SettingsStore store, CancellationToken token)
+    public static async Task<SavedWave> Configure(SettingsStore store, CancellationToken token, bool russian = false)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(store.WavePath)!);
         while (true)
@@ -14,33 +15,44 @@ internal static class SetupAudio
             string staged = Path.Combine(Path.GetDirectoryName(store.WavePath)!, $"{Guid.NewGuid():N}.wav");
             try
             {
-                string choice = SetupCli.Choice("Test audio: file, mic, or tts", File.Exists(store.WavePath) ? "keep" : "file",
+                string choice = russian
+                    ? SetupCli.Choice("Источник фразы: 1 — Windows TTS, 2 — запись голоса, 3 — файл WAV", "1", "1", "2", "3") switch
+                    {
+                        "1" => "tts",
+                        "2" => "mic",
+                        _ => "file"
+                    }
+                    : SetupCli.Choice("Test audio: file, mic, or tts", File.Exists(store.WavePath) ? "keep" : "file",
                     "file", "mic", "tts", "keep");
                 switch (choice)
                 {
                     case "keep":
                         return Validate(store.WavePath, token);
                     case "file":
-                        string source = SetupCli.Prompt("Path to the speech WAV").Trim('"');
+                        string source = SetupCli.Prompt(russian ? "Путь к файлу WAV" : "Path to the speech WAV").Trim('"');
                         var info = new FileInfo(source);
                         if (info.Length > 4 * 1024 * 1024)
                             throw new ArgumentException("The selected WAV is too large for a 4-second test clip.");
                         File.Copy(source, staged);
                         break;
                     case "mic":
-                        var microphone = SetupCli.Device("Physical microphone for recording the test WAV", ProbeMode.Capture);
-                        Console.WriteLine("Use a physical microphone. After the start signal, speak a varied phrase for 3 to 4 seconds.");
-                        if (SetupCli.Choice("Record and store this phrase locally?", "no", "yes", "no") != "yes")
+                        var microphone = russian ? Menu.Device("Физический микрофон для записи фразы", ProbeMode.Capture) :
+                            SetupCli.Device("Physical microphone for recording the test WAV", ProbeMode.Capture);
+                        Console.WriteLine(russian ? "После сигнала произнесите разнообразную фразу за 3–4 секунды." :
+                            "Use a physical microphone. After the start signal, speak a varied phrase for 3 to 4 seconds.");
+                        if (russian ? SetupCli.Choice("Записать и сохранить фразу на этом ПК? 1 — да, 0 — нет", "0", "0", "1") != "1" :
+                            SetupCli.Choice("Record and store this phrase locally?", "no", "yes", "no") != "yes")
                             continue;
                         var recording = WasapiProbe.Record(ProbeMode.Capture, microphone.Id, TimeSpan.FromSeconds(4),
-                            new(Guid.NewGuid()), TextWriter.Null, token, () => Console.WriteLine("Speak now."));
+                            new(Guid.NewGuid()), TextWriter.Null, token, () => Console.WriteLine(russian ? "Говорите." : "Speak now."));
                         try { RecordingFiles.WriteWave(staged, recording.Samples, recording.Timing.SampleRate); }
                         finally { recording.ClearAudio(); }
                         break;
                     case "tts":
                         if (await Synthesize(staged, token) is not { } synthesized)
                         {
-                            Console.WriteLine("No usable installed Windows TTS voice produced a valid clip. Choose mic to record a phrase, or import a WAV.");
+                            Console.WriteLine(russian ? "Windows TTS не смог создать подходящую фразу. Запишите голос или выберите WAV." :
+                                "No usable installed Windows TTS voice produced a valid clip. Choose mic to record a phrase, or import a WAV.");
                             continue;
                         }
                         File.Move(staged, store.WavePath, overwrite: true);
@@ -53,7 +65,7 @@ internal static class SetupAudio
             catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or InvalidOperationException or
                 System.Runtime.InteropServices.COMException)
             {
-                Console.WriteLine($"Test WAV setup failed. {error.Message}");
+                Console.WriteLine(russian ? "Не удалось подготовить WAV. Выберите разборчивую фразу длиной 1,5–4 секунды." : $"Test WAV setup failed. {error.Message}");
             }
             finally { File.Delete(staged); }
         }
@@ -110,75 +122,92 @@ internal static class SetupAudio
         }
     }
 
-    internal static async Task<SavedWave?> Synthesize(string path, CancellationToken token)
+    internal static Task<SavedWave?> Synthesize(string path, CancellationToken token) =>
+        Task.Run(() => WindowsSpeech(path, token), token);
+
+    private static SavedWave? WindowsSpeech(string path, CancellationToken token)
     {
-        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        if (!File.Exists(powershell))
-            return null;
-        var start = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (string argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", """
-            $ErrorActionPreference = 'Stop'
-            Add-Type -AssemblyName System.Speech
-            $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-            try {
-                $index = 0
-                foreach ($entry in $synth.GetInstalledVoices()) {
-                    if (!$entry.Enabled) { continue }
-                    $language = $entry.VoiceInfo.Culture.TwoLetterISOLanguageName
-                    $phrase = switch ($language) {
-                        'en' { 'A quiet river carries bright leaves past the old wooden bridge.' }
-                        'ru' { $env:DLM_SETUP_RUSSIAN_PHRASE }
-                    }
-                    if (!$phrase) { continue }
-                    try {
-                        $synth.SelectVoice($entry.VoiceInfo.Name)
-                        $synth.Rate = 1
-                        $synth.SetOutputToWaveFile(($env:DLM_SETUP_AUDIO_TEMP + '.candidate-' + $index))
-                        try { $synth.Speak($phrase) } finally { $synth.SetOutputToNull() }
-                    } catch { }
-                    $index++
-                }
-            } finally { $synth.Dispose() }
-            """ })
-            start.ArgumentList.Add(argument);
-        start.Environment["DLM_SETUP_AUDIO_TEMP"] = path;
+        const int createForWrite = 3; // SAPI SpeechStreamFileMode.SSFMCreateForWrite
+        const int asyncSpeak = 1; // SAPI SpeechVoiceSpeakFlags.SVSFlagsAsync
+        const int purge = 2; // SAPI SpeechVoiceSpeakFlags.SVSFPurgeBeforeSpeak
         using var phrase = new StreamReader(typeof(SetupAudio).Assembly
             .GetManifestResourceStream("DelayMeasure.Client.RussianTestPhrase.txt")!);
-        start.Environment["DLM_SETUP_RUSSIAN_PHRASE"] = phrase.ReadToEnd().Trim();
-        start.Environment.Remove("DLM_TOKEN");
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Windows TTS.");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        string pattern = Path.GetFileName(path) + ".candidate-*";
+        string russian = phrase.ReadToEnd().Trim();
+        var voiceType = Type.GetTypeFromProgID("SAPI.SpVoice");
+        var streamType = Type.GetTypeFromProgID("SAPI.SpFileStream");
+        if (voiceType is null || streamType is null)
+            return null;
+
+        dynamic? voice = null;
+        dynamic? voices = null;
         try
         {
-            try { await process.WaitForExitAsync(deadline.Token); }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
-            if (process.ExitCode != 0)
-                return null;
-            foreach (string candidate in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, pattern))
+            voice = Activator.CreateInstance(voiceType)!;
+            voice.Rate = 1;
+            voices = voice.GetVoices("", "");
+            int count = voices.Count;
+            for (int i = 0; i < count; i++)
             {
+                token.ThrowIfCancellationRequested();
+                dynamic? selected = null;
+                dynamic? stream = null;
                 try
                 {
-                    var wave = Validate(candidate, token);
-                    File.Move(candidate, path);
-                    return wave with { Path = path };
+                    selected = voices.Item(i);
+                    string langs = selected.GetAttribute("Language");
+                    int lcid = int.Parse(langs.Split(';')[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    string? text = CultureInfo.GetCultureInfo(lcid).TwoLetterISOLanguageName switch
+                    {
+                        "en" => "A quiet river carries bright leaves past the old wooden bridge.",
+                        "ru" => russian,
+                        _ => null
+                    };
+                    if (text is null)
+                        continue;
+
+                    voice.Voice = selected;
+                    stream = Activator.CreateInstance(streamType)!;
+                    stream.Open(path, createForWrite, false);
+                    try
+                    {
+                        voice.AudioOutputStream = stream;
+                        voice.Speak(text, asyncSpeak);
+                        var deadline = System.Diagnostics.Stopwatch.StartNew();
+                        while (!voice.WaitUntilDone(100))
+                        {
+                            if (token.IsCancellationRequested || deadline.Elapsed > TimeSpan.FromSeconds(10))
+                            {
+                                voice.Speak("", purge);
+                                token.ThrowIfCancellationRequested();
+                                throw new TimeoutException();
+                            }
+                        }
+                    }
+                    finally { stream.Close(); }
+                    return Validate(path, token);
                 }
-                catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException) { }
+                catch (Exception error) when (error is COMException or TimeoutException or FormatException or IOException or
+                    InvalidDataException or ArgumentException)
+                {
+                    File.Delete(path);
+                }
+                finally
+                {
+                    if (stream is not null)
+                        Marshal.ReleaseComObject((object)stream);
+                    if (selected is not null)
+                        Marshal.ReleaseComObject((object)selected);
+                }
             }
-            return null;
         }
+        catch (COMException) { }
         finally
         {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync(CancellationToken.None);
-            await Task.WhenAll(stdout, stderr);
-            foreach (string candidate in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, pattern))
-                File.Delete(candidate);
+            if (voices is not null)
+                Marshal.ReleaseComObject((object)voices);
+            if (voice is not null)
+                Marshal.ReleaseComObject((object)voice);
         }
+        return null;
     }
 }

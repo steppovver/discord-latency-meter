@@ -17,9 +17,17 @@ internal sealed class LabSession : IDisposable
     private ClientBuild? receiverBuild;
     private bool joined, running, ending, acknowledged, disposed, receiverAllowsSave, saveAudio;
 
-    public LabSession() => Token = lifetime.Token;
+    private readonly bool allowRetention;
+    private LabResult? summary;
 
-    public Guid Id { get; } = Guid.NewGuid();
+    public LabSession(Guid id = default, bool allowRetention = true)
+    {
+        Id = id == Guid.Empty ? Guid.NewGuid() : id;
+        this.allowRetention = allowRetention;
+        Token = lifetime.Token;
+    }
+
+    public Guid Id { get; }
     public CancellationToken Token { get; }
     public bool ReceiverAcknowledged { get { lock (gate) return acknowledged; } }
     public bool CanJoin { get { lock (gate) return Joinable(); } }
@@ -58,10 +66,10 @@ internal sealed class LabSession : IDisposable
                         return (new(acknowledged ? "acknowledged" : receiverBuild is null ? "waiting" : "prepared",
                             RunId: Id, Build: receiverBuild, SaveAudio: receiverAllowsSave), null);
                     return (new(ending ? "ended" : running ? "armed" : "waiting", TrialId: active, RunId: Id,
-                        SaveAudio: running && saveAudio), null);
+                        SaveAudio: running && saveAudio, Summary: ending ? summary : null), null);
                 case "lab-prepare" when !sender && receiverBuild is null && request.Build is not null:
                     receiverBuild = request.Build;
-                    receiverAllowsSave = request.SaveAudio;
+                    receiverAllowsSave = allowRetention && request.SaveAudio;
                     return (new("ok"), null);
                 case "lab-start" when sender && joined && receiverBuild is not null && !ending && trial is null &&
                     (!request.SaveAudio || receiverAllowsSave) &&
@@ -75,7 +83,9 @@ internal sealed class LabSession : IDisposable
                     running = true;
                     saveAudio = request.SaveAudio;
                     return (new("ok", TrialId: active, SaveAudio: saveAudio), null);
-                case "lab-end" when sender && trial is null && !ending:
+                case "lab-end" when sender && trial is null && !ending &&
+                    (request.Summary is null || request.Summary.IsValid() && request.Summary.Attempts == used.Count):
+                    summary = request.Summary;
                     ending = true;
                     return (new("ok"), null);
                 case "lab-ack" when !sender && ending:

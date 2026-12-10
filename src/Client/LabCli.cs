@@ -130,7 +130,7 @@ internal static class LabCli
 
     private static LabRun Connect(Uri server, string access) => new(server, access, new LabAudio(), Console.Out, Countdown);
 
-    private static void Countdown(CancellationToken token)
+    internal static void Countdown(CancellationToken token)
     {
         for (int seconds = TrialTiming.CountdownSeconds; seconds > 0; seconds--)
         {

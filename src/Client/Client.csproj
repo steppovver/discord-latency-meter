@@ -9,7 +9,10 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="RussianTestPhrase.txt" />
-    <None Include="../../tools/field-report.ps1" Link="field-report.ps1" CopyToPublishDirectory="PreserveNewest" />
+    <EmbeddedResource Include="$(DelayMeterReleaseTokenFile)" LogicalName="DelayMeasure.ReleaseToken"
+                      Condition="'$(Configuration)' == 'Release' and '$(DelayMeterReleaseTokenFile)' != ''" />
+    <None Include="../../tools/field-report.ps1" Link="field-report.ps1" CopyToPublishDirectory="PreserveNewest"
+          Condition="'$(PublishSingleFile)' != 'true'" />
     <InternalsVisibleTo Include="DelayMeasure.Core.Tests" />
     <ProjectReference Include="../WindowsAudio/WindowsAudio.csproj" />
     <ProjectReference Include="../Protocol/Protocol.csproj" />
